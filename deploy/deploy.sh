@@ -34,8 +34,12 @@ REMOTE="${DEPLOY_USER}@${DEPLOY_HOST}"
 ssh_cmd() { ssh "${SSH_OPTS[@]}" "$REMOTE" "$@"; }
 rsync_ssh() { printf 'ssh'; printf ' %q' "${SSH_OPTS[@]}"; }
 
-echo "==> Ensuring remote directories exist"
-ssh_cmd "mkdir -p $(printf %q "$DEPLOY_PATH")/config $(printf %q "$DEPLOY_PATH")/data"
+echo "==> Ensuring remote directories and rsync exist"
+ssh_cmd "mkdir -p $(printf %q "$DEPLOY_PATH")/config $(printf %q "$DEPLOY_PATH")/data; \
+  if ! command -v rsync >/dev/null 2>&1; then \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update -qq && apt-get install -y -qq rsync >/dev/null; \
+  fi"
 
 echo "==> Syncing project files to $REMOTE:$DEPLOY_PATH"
 RSYNC_RSH="$(rsync_ssh)"
