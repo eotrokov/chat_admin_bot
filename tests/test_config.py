@@ -1,7 +1,7 @@
 from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
-from telegram_admin_bot.config import ChatSchedule
+from telegram_admin_bot.config import ChatSchedule, load_admin_ids
 
 
 def make_schedule(open_at: time, close_at: time, days: set[int] | None = None) -> ChatSchedule:
@@ -35,3 +35,10 @@ def test_overnight_schedule_uses_previous_day_before_close_time() -> None:
     assert schedule.is_open_at(datetime(2026, 8, 3, 23, 0, tzinfo=timezone.utc))
     assert schedule.is_open_at(datetime(2026, 8, 4, 5, 59, tzinfo=timezone.utc))
     assert not schedule.is_open_at(datetime(2026, 8, 4, 6, 0, tzinfo=timezone.utc))
+
+
+def test_load_admin_ids_from_json(tmp_path) -> None:
+    admins_file = tmp_path / "admins.json"
+    admins_file.write_text('{"admin_user_ids": [123, "456"]}', encoding="utf-8")
+
+    assert load_admin_ids(admins_file) == frozenset({123, 456})

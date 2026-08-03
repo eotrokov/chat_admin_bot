@@ -5,7 +5,7 @@ from datetime import datetime, time
 import json
 from pathlib import Path
 from typing import Iterable
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 
 DAY_ALIASES = {
@@ -63,16 +63,7 @@ class ChatSchedule:
         )
 
 
-@dataclass(frozen=True)
-class BotConfig:
-    groups: tuple[ChatSchedule, ...]
-    check_interval_seconds: int = 60
-
-    def get_group(self, chat_id: int) -> ChatSchedule | None:
-        return next((group for group in self.groups if group.chat_id == chat_id), None)
-
-
-def load_config(path: str | Path) -> BotConfig:
+def load_admin_ids(path: str | Path) -> frozenset[int]:
     config_path = Path(path)
     try:
         raw_config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -81,49 +72,20 @@ def load_config(path: str | Path) -> BotConfig:
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Config file is not valid JSON: {config_path}") from exc
 
-    groups = raw_config.get("groups")
-    if not isinstance(groups, list) or not groups:
-        raise ConfigError("Config must contain a non-empty 'groups' list")
+    admin_ids = raw_config.get("admin_user_ids")
+    if not isinstance(admin_ids, list) or not admin_ids:
+        raise ConfigError("Config must contain a non-empty 'admin_user_ids' list")
 
-    interval = raw_config.get("check_interval_seconds", 60)
-    if not isinstance(interval, int) or interval < 10:
-        raise ConfigError("'check_interval_seconds' must be an integer >= 10")
-
-    return BotConfig(
-        groups=tuple(_parse_group(group, index) for index, group in enumerate(groups)),
-        check_interval_seconds=interval,
-    )
-
-
-def _parse_group(group: object, index: int) -> ChatSchedule:
-    if not isinstance(group, dict):
-        raise ConfigError(f"Group #{index + 1} must be an object")
-
-    try:
-        chat_id = int(group["chat_id"])
-        title = str(group.get("title") or chat_id)
-        timezone = ZoneInfo(str(group["timezone"]))
-        open_at = _parse_time(str(group["open_at"]))
-        close_at = _parse_time(str(group["close_at"]))
-    except KeyError as exc:
-        raise ConfigError(f"Group #{index + 1} is missing required key: {exc.args[0]}") from exc
-    except (TypeError, ValueError) as exc:
-        raise ConfigError(f"Group #{index + 1} contains invalid values") from exc
-    except ZoneInfoNotFoundError as exc:
-        raise ConfigError(f"Group #{index + 1} has unknown timezone") from exc
-
-    days = _parse_days(group.get("days", list(range(7))))
-    return ChatSchedule(
-        chat_id=chat_id,
-        title=title,
-        timezone=timezone,
-        open_at=open_at,
-        close_at=close_at,
-        days=frozenset(days),
-    )
+    parsed_ids: set[int] = set()
+    for value in admin_ids:
+        try:
+            parsed_ids.add(int(value))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"Invalid admin user id: {value}") from exc
+    return frozenset(parsed_ids)
 
 
-def _parse_time(value: str) -> time:
+def parse_time(value: str) -> time:
     parts = value.split(":")
     if len(parts) != 2:
         raise ConfigError(f"Time must have HH:MM format: {value}")
@@ -135,7 +97,7 @@ def _parse_time(value: str) -> time:
     return time(hour=hour, minute=minute)
 
 
-def _parse_days(values: object) -> frozenset[int]:
+def parse_days(values: object) -> frozenset[int]:
     if not isinstance(values, Iterable) or isinstance(values, (str, bytes)):
         raise ConfigError("'days' must be a list of weekdays")
 
