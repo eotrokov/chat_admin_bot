@@ -20,6 +20,9 @@ dev = [
 [project.scripts]
 telegram-admin-bot = "telegram_admin_bot.bot:main"
 
+[tool.setuptools.packages.find]
+include = ["telegram_admin_bot*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
