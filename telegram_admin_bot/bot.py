@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ ACTIVE_BOT_STATUSES = {"member", "administrator"}
 INACTIVE_BOT_STATUSES = {"left", "kicked"}
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_CHECK_INTERVAL_SECONDS = 60
+PLACEHOLDER_ADMIN_ID = 123456789
 
 
 def main() -> None:
@@ -89,10 +91,17 @@ def parse_check_interval(raw_value: str | None) -> int:
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
     if not message:
         return
     if await leave_if_unmanaged_and_untrusted(update, context):
         return
+
+    bootstrap_note = ""
+    if chat and chat.type == "private" and user:
+        bootstrap_note = await maybe_bootstrap_admin(context, user.id)
+        bootstrap_note = f"\n\nВаш Telegram user ID: `{user.id}`.{bootstrap_note}"
 
     await message.reply_text(
         "Я бот-администратор для групповых чатов.\n\n"
@@ -103,6 +112,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/close - закрыть текущий чат вручную\n"
         "/leave - удалить чат из управления и выйти\n\n"
         "В личке доверенным администраторам доступны /chats, /remove <chat_id>, /reload_admins."
+        f"{bootstrap_note}",
+        parse_mode="Markdown",
     )
 
 
@@ -283,6 +294,28 @@ async def remove_or_leave_chat(
         await context.bot.leave_chat(chat_id)
     except TelegramError as exc:
         await message.reply_text(f"Настройки удалены, но выйти из чата не удалось: {exc.message}")
+
+
+async def maybe_bootstrap_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str:
+    """Promote the first private /start user when only the placeholder admin is configured."""
+    admin_ids: frozenset[int] = context.application.bot_data["admin_ids"]
+    if admin_ids != frozenset({PLACEHOLDER_ADMIN_ID}):
+        return ""
+    if user_id == PLACEHOLDER_ADMIN_ID:
+        return ""
+
+    admins_path: Path = context.application.bot_data["admins_path"]
+    payload = {"admin_user_ids": [user_id]}
+    admins_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    context.application.bot_data["admin_ids"] = frozenset({user_id})
+    LOGGER.info("Bootstrapped trusted admin from placeholder: %s", user_id)
+    return (
+        "\nВы зарегистрированы как первый доверенный администратор. "
+        "Теперь можно добавлять бота в группы и выполнять /setup."
+    )
 
 
 async def reload_admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

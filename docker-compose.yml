@@ -10,7 +10,7 @@ services:
       BOT_ADMINS_FILE: /app/config/admins.json
       BOT_DB: /app/data/bot.sqlite3
     volumes:
-      - ./config/admins.json:/app/config/admins.json:ro
+      - ./config/admins.json:/app/config/admins.json
       - bot-data:/app/data
     logging:
       driver: json-file
