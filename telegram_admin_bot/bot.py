@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ ACTIVE_BOT_STATUSES = {"member", "administrator"}
 INACTIVE_BOT_STATUSES = {"left", "kicked"}
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_CHECK_INTERVAL_SECONDS = 60
+PLACEHOLDER_ADMIN_ID = 123456789
+CLOSED_CHAT_DM = "привет, ты че охуел? ты время видел?"
 
 
 def main() -> None:
@@ -66,6 +69,12 @@ def main() -> None:
     application.add_handler(CommandHandler("remove_admin", remove_admin_command))
     application.add_handler(CommandHandler("reload_admins", reload_admins_command))
     application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unmanaged_group_command))
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            closed_chat_message,
+        )
+    )
     application.add_error_handler(error_handler)
 
     schedule_enforcement(application)
@@ -79,6 +88,9 @@ def configure_logging() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx logs full request URLs, which include the bot token path segment.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def parse_check_interval(raw_value: str | None) -> int:
@@ -93,10 +105,17 @@ def parse_check_interval(raw_value: str | None) -> int:
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
     if not message:
         return
     if await leave_if_unmanaged_and_untrusted(update, context):
         return
+
+    bootstrap_note = ""
+    if chat and chat.type == "private" and user:
+        bootstrap_note = await maybe_bootstrap_admin(context, user.id)
+        bootstrap_note = f"\n\nВаш Telegram user ID: `{user.id}`.{bootstrap_note}"
 
     await message.reply_text(
         "Я бот-администратор для групповых чатов.\n\n"
@@ -109,6 +128,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "В личке доверенным администраторам доступны:\n"
         "/chats, /remove <chat_id>, /admins, /add_admin <user_id>, "
         "/remove_admin <user_id>, /reload_admins."
+        f"{bootstrap_note}",
+        parse_mode="Markdown",
     )
 
 
@@ -355,6 +376,31 @@ async def remove_admin_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await message.reply_text(f"Администратор {user_id} удален.")
 
 
+async def maybe_bootstrap_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str:
+    """Promote the first private /start user when only the placeholder admin is configured."""
+    admin_ids: frozenset[int] = context.application.bot_data["admin_ids"]
+    if admin_ids != frozenset({PLACEHOLDER_ADMIN_ID}):
+        return ""
+    if user_id == PLACEHOLDER_ADMIN_ID:
+        return ""
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    admins_path: Path = context.application.bot_data["admins_path"]
+    payload = {"admin_user_ids": [user_id]}
+    admins_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    store.remove_admin(PLACEHOLDER_ADMIN_ID)
+    store.add_admin(user_id)
+    context.application.bot_data["admin_ids"] = frozenset({user_id})
+    LOGGER.info("Bootstrapped trusted admin from placeholder: %s", user_id)
+    return (
+        "\nВы зарегистрированы как первый доверенный администратор. "
+        "Теперь можно добавлять бота в группы и выполнять /setup."
+    )
+
+
 async def reload_admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message:
@@ -396,6 +442,45 @@ def parse_user_id_arg(args: list[str] | tuple[str, ...]) -> int:
     if user_id <= 0:
         raise ValueError("user_id должен быть положительным числом.")
     return user_id
+
+
+async def closed_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if not chat or not message or not user or chat.type not in GROUP_CHAT_TYPES:
+        return
+    if user.is_bot:
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    schedule = store.get_schedule(chat.id)
+    if not schedule:
+        return
+    if is_chat_currently_open(context, schedule):
+        return
+
+    member = await context.bot.get_chat_member(chat.id, user.id)
+    if member.status in {"administrator", "creator"}:
+        return
+
+    try:
+        await message.delete()
+    except TelegramError:
+        LOGGER.exception("Failed to delete message %s in closed chat %s", message.message_id, chat.id)
+        return
+
+    try:
+        await context.bot.send_message(chat_id=user.id, text=CLOSED_CHAT_DM)
+    except TelegramError as exc:
+        LOGGER.info("Could not DM user %s about closed chat %s: %s", user.id, chat.id, exc)
+
+
+def is_chat_currently_open(context: ContextTypes.DEFAULT_TYPE, schedule: ChatSchedule) -> bool:
+    cached = context.application.bot_data["chat_states"].get(schedule.chat_id)
+    if cached is not None:
+        return bool(cached)
+    return schedule.is_open_at(datetime.now(timezone.utc))
 
 
 async def unmanaged_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -460,14 +545,16 @@ async def apply_chat_state(
     *,
     reason: str,
 ) -> None:
+    # Keep send permissions enabled even when closed so the bot can see messages,
+    # delete them, and DM the sender. Closed state is enforced by closed_chat_message.
     await application.bot.set_chat_permissions(
         chat_id=group.chat_id,
-        permissions=build_permissions(is_open),
+        permissions=build_permissions(True),
         use_independent_chat_permissions=True,
     )
     application.bot_data["chat_states"][group.chat_id] = is_open
     LOGGER.info(
-        "Chat %s (%s) permissions changed to %s by %s",
+        "Chat %s (%s) marked %s by %s",
         group.chat_id,
         group.title,
         "open" if is_open else "closed",
