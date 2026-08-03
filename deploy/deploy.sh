@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Deploy the bot to a remote VPS over SSH.
+#
+# Required env:
+#   DEPLOY_HOST          e.g. 203.0.113.10 or bot.example.com
+#   DEPLOY_USER          e.g. root or ubuntu
+#
+# Optional env:
+#   DEPLOY_PATH          default: /opt/telegram-admin-bot
+#   DEPLOY_SSH_KEY       path to private key (otherwise uses ssh-agent / default keys)
+#   DEPLOY_SSH_PORT      default: 22
+#   DEPLOY_BRANCH        default: main
+#
+# Example:
+#   DEPLOY_HOST=1.2.3.4 DEPLOY_USER=ubuntu ./deploy/deploy.sh
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+: "${DEPLOY_HOST:?Set DEPLOY_HOST}"
+: "${DEPLOY_USER:?Set DEPLOY_USER}"
+
+DEPLOY_PATH="${DEPLOY_PATH:-/opt/telegram-admin-bot}"
+DEPLOY_SSH_PORT="${DEPLOY_SSH_PORT:-22}"
+DEPLOY_BRANCH="${DEPLOY_BRANCH:-main}"
+
+SSH_OPTS=(-p "$DEPLOY_SSH_PORT" -o StrictHostKeyChecking=accept-new)
+if [[ -n "${DEPLOY_SSH_KEY:-}" ]]; then
+  SSH_OPTS+=(-i "$DEPLOY_SSH_KEY")
+fi
+
+REMOTE="${DEPLOY_USER}@${DEPLOY_HOST}"
+ssh_cmd() { ssh "${SSH_OPTS[@]}" "$REMOTE" "$@"; }
+rsync_ssh() { printf 'ssh'; printf ' %q' "${SSH_OPTS[@]}"; }
+
+echo "==> Ensuring remote directories exist"
+ssh_cmd "mkdir -p $(printf %q "$DEPLOY_PATH")/config $(printf %q "$DEPLOY_PATH")/data"
+
+echo "==> Syncing project files to $REMOTE:$DEPLOY_PATH"
+RSYNC_RSH="$(rsync_ssh)"
+rsync -az --delete \
+  --exclude '.git/' \
+  --exclude '.venv/' \
+  --exclude 'venv/' \
+  --exclude '__pycache__/' \
+  --exclude '.pytest_cache/' \
+  --exclude 'data/' \
+  --exclude '.env' \
+  --exclude 'config/admins.json' \
+  -e "$RSYNC_RSH" \
+  "$ROOT_DIR/" \
+  "$REMOTE:$DEPLOY_PATH/"
+
+echo "==> Checking remote secrets"
+MISSING="$(ssh_cmd "set -e; missing=; \
+  [[ -f $(printf %q "$DEPLOY_PATH")/.env ]] || missing=\"\$missing .env\"; \
+  [[ -f $(printf %q "$DEPLOY_PATH")/config/admins.json ]] || missing=\"\$missing config/admins.json\"; \
+  echo \"\$missing\"")"
+
+if [[ -n "${MISSING// /}" ]]; then
+  cat >&2 <<EOF
+Remote is missing required files:$MISSING
+
+On the server, create them once:
+  cd $DEPLOY_PATH
+  cp deploy/env.production.example .env
+  cp config/admins.example.json config/admins.json
+  # edit .env and config/admins.json, then re-run this script
+EOF
+  exit 1
+fi
+
+echo "==> Building and restarting container (branch hint: $DEPLOY_BRANCH)"
+ssh_cmd "cd $(printf %q "$DEPLOY_PATH") && docker compose up -d --build --remove-orphans && docker compose ps"
+
+echo "==> Recent logs"
+ssh_cmd "cd $(printf %q "$DEPLOY_PATH") && docker compose logs --tail=40 bot"
+
+echo "==> Deploy finished"
