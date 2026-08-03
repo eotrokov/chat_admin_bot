@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telegram-admin-bot"
+version = "0.1.0"
+description = "Telegram group admin bot with scheduled chat permissions"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "python-telegram-bot[job-queue]",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[project.scripts]
+telegram-admin-bot = "telegram_admin_bot.bot:main"
+
+[tool.setuptools.packages.find]
+include = ["telegram_admin_bot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
