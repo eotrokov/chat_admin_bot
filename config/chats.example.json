@@ -1,0 +1,13 @@
+{
+  "check_interval_seconds": 60,
+  "groups": [
+    {
+      "chat_id": -1001234567890,
+      "title": "Example group",
+      "timezone": "Europe/Moscow",
+      "open_at": "08:00",
+      "close_at": "23:00",
+      "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    }
+  ]
+}
