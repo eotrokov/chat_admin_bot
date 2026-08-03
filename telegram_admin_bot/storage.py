@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
 import sqlite3
+from typing import Iterable
 from zoneinfo import ZoneInfo
 
 from telegram_admin_bot.config import ChatSchedule, parse_time
@@ -91,6 +92,51 @@ class ScheduleStore:
 
         return tuple(_row_to_schedule(row) for row in rows)
 
+    def ensure_admins(self, admin_ids: Iterable[int]) -> frozenset[int]:
+        """Insert missing admin IDs and return the full trusted-admin set."""
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO trusted_admins (user_id)
+                VALUES (?)
+                ON CONFLICT(user_id) DO NOTHING
+                """,
+                ((admin_id,) for admin_id in admin_ids),
+            )
+            rows = connection.execute(
+                "SELECT user_id FROM trusted_admins ORDER BY user_id"
+            ).fetchall()
+        return frozenset(row[0] for row in rows)
+
+    def list_admins(self) -> frozenset[int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT user_id FROM trusted_admins ORDER BY user_id"
+            ).fetchall()
+        return frozenset(row[0] for row in rows)
+
+    def add_admin(self, user_id: int) -> bool:
+        """Add a trusted admin. Returns True if the user was newly added."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO trusted_admins (user_id)
+                VALUES (?)
+                ON CONFLICT(user_id) DO NOTHING
+                """,
+                (user_id,),
+            )
+            return cursor.rowcount > 0
+
+    def remove_admin(self, user_id: int) -> bool:
+        """Remove a trusted admin. Returns True if the user was removed."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM trusted_admins WHERE user_id = ?",
+                (user_id,),
+            )
+            return cursor.rowcount > 0
+
     def _init_schema(self) -> None:
         with self._connect() as connection:
             connection.execute(
@@ -102,6 +148,13 @@ class ScheduleStore:
                     open_at TEXT NOT NULL,
                     close_at TEXT NOT NULL,
                     days TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trusted_admins (
+                    user_id INTEGER PRIMARY KEY
                 )
                 """
             )
