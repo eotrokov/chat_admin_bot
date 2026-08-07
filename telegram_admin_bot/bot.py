@@ -6,19 +6,46 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from telegram import ChatPermissions, Update
+from telegram import (
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice,
+    Update,
+)
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    PreCheckoutQueryHandler,
     filters,
 )
 
-from telegram_admin_bot.config import ChatSchedule, ConfigError, load_admin_ids, parse_days, parse_time
+from telegram_admin_bot.config import (
+    CLOSE_MODE_LABELS,
+    ChatSchedule,
+    ConfigError,
+    TimeWindow,
+    load_admin_ids,
+    parse_bool_arg,
+    parse_close_mode,
+    parse_days,
+    parse_time,
+    parse_windows,
+)
+from telegram_admin_bot.monetization import (
+    MonetizationConfig,
+    build_premium_payload,
+    extend_premium_until,
+    load_monetization_config,
+    parse_premium_payload,
+)
 from telegram_admin_bot.storage import ScheduleStore
 
 
@@ -28,6 +55,9 @@ ACTIVE_BOT_STATUSES = {"member", "administrator"}
 INACTIVE_BOT_STATUSES = {"left", "kicked"}
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_CHECK_INTERVAL_SECONDS = 60
+PRIVATE_STRANGER_REPLY = "Привет. Давай дружить!"
+CALLBACK_PREFIX = "menu:"
+PAY_CALLBACK_PREMIUM = "pay:premium"
 
 
 def main() -> None:
@@ -42,18 +72,29 @@ def main() -> None:
     store = ScheduleStore(os.environ.get("BOT_DB", "data/bot.sqlite3"))
     admin_ids = store.ensure_admins(seed_admin_ids)
     check_interval = parse_check_interval(os.environ.get("CHECK_INTERVAL_SECONDS"))
+    monetization = load_monetization_config()
 
     application = ApplicationBuilder().token(token).build()
     application.bot_data["admins_path"] = admins_path
     application.bot_data["admin_ids"] = admin_ids
+    application.bot_data["seed_admin_ids"] = seed_admin_ids
     application.bot_data["store"] = store
     application.bot_data["check_interval_seconds"] = check_interval
     application.bot_data["chat_states"] = {}
+    application.bot_data["monetization"] = monetization
 
     application.add_handler(ChatMemberHandler(bot_membership_changed, ChatMemberHandler.MY_CHAT_MEMBER))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE, private_non_admin_gate), group=-1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
+    application.add_handler(CommandHandler("menu", menu_command))
     application.add_handler(CommandHandler("setup", setup_command))
+    application.add_handler(CommandHandler("windows", windows_command))
+    application.add_handler(CommandHandler("mode", mode_command))
+    application.add_handler(CommandHandler("announce", announce_command))
+    application.add_handler(CommandHandler("pause", pause_command))
+    application.add_handler(CommandHandler("resume", resume_command))
+    application.add_handler(CommandHandler("whitelist", whitelist_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("schedule", status_command))
     application.add_handler(CommandHandler("chats", chats_command))
@@ -65,12 +106,26 @@ def main() -> None:
     application.add_handler(CommandHandler("add_admin", add_admin_command))
     application.add_handler(CommandHandler("remove_admin", remove_admin_command))
     application.add_handler(CommandHandler("reload_admins", reload_admins_command))
+    application.add_handler(CommandHandler("premium", premium_command))
+    application.add_handler(CommandHandler("buy", premium_command))
+    application.add_handler(CommandHandler("paysupport", paysupport_command))
+    application.add_handler(CommandHandler("terms", terms_command))
+    application.add_handler(CommandHandler("grant_premium", grant_premium_command))
+    application.add_handler(CommandHandler("revoke_premium", revoke_premium_command))
+    application.add_handler(CallbackQueryHandler(menu_callback, pattern=f"^{CALLBACK_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(premium_pay_callback, pattern=f"^{PAY_CALLBACK_PREMIUM}$"))
+    application.add_handler(PreCheckoutQueryHandler(precheckout_callback))
+    application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_handler))
     application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unmanaged_group_command))
     application.add_error_handler(error_handler)
 
     schedule_enforcement(application)
 
-    LOGGER.info("Starting Telegram admin bot with %s trusted admin(s)", len(admin_ids))
+    LOGGER.info(
+        "Starting Telegram admin bot with %s trusted admin(s); monetization=%s",
+        len(admin_ids),
+        "on" if monetization.enabled else "off",
+    )
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
@@ -79,6 +134,9 @@ def configure_logging() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx logs full request URLs, which include the bot token path segment.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def parse_check_interval(raw_value: str | None) -> int:
@@ -91,25 +149,72 @@ def parse_check_interval(raw_value: str | None) -> int:
     return interval
 
 
+async def private_non_admin_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Reply friendly to private non-admins and stop further handlers."""
+    chat = update.effective_chat
+    message = update.effective_message
+    if not chat or chat.type != "private" or not message:
+        return
+    if await is_trusted_admin(update, context):
+        return
+
+    # Telegram requires public access to payment support/terms commands.
+    text = message.text if isinstance(message.text, str) else ""
+    normalized = text.strip().lower()
+    if normalized.startswith("/paysupport") or normalized.startswith("/terms"):
+        return
+
+    await message.reply_text(PRIVATE_STRANGER_REPLY)
+    raise ApplicationHandlerStop
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
+    chat = update.effective_chat
     if not message:
         return
     if await leave_if_unmanaged_and_untrusted(update, context):
         return
 
-    await message.reply_text(
+    help_text = (
         "Я бот-администратор для групповых чатов.\n\n"
-        "Настройка выполняется командами бота:\n"
-        "/setup 08:00 23:00 Europe/Moscow mon,tue,wed,thu,fri - сохранить расписание текущего чата\n"
-        "/status - показать расписание\n"
-        "/open - открыть текущий чат вручную\n"
-        "/close - закрыть текущий чат вручную\n"
-        "/leave - удалить чат из управления и выйти\n\n"
-        "В личке доверенным администраторам доступны:\n"
-        "/chats, /remove <chat_id>, /admins, /add_admin <user_id>, "
-        "/remove_admin <user_id>, /reload_admins."
+        "В группе:\n"
+        "/setup 08:00 23:00 Europe/Moscow mon,tue,wed,thu,fri - расписание\n"
+        "/windows 08:00-13:00 18:00-22:00 - несколько окон\n"
+        "/mode readonly|text - режим закрытия\n"
+        "/announce on|off - сообщения при открытии/закрытии\n"
+        "/pause /resume - пауза авторасписания\n"
+        "/whitelist add|remove|list <user_id> - кто может писать ночью\n"
+        "/status /open /close /leave\n\n"
+        "В личке:\n"
+        "/menu - кнопки управления чатами\n"
+        "/premium - статус и оплата Stars\n"
+        "/chats /status /open /close /remove\n"
+        "/admins /add_admin /remove_admin /reload_admins\n"
+        "/paysupport /terms"
     )
+
+    if chat and chat.type == "private" and await is_trusted_admin(update, context):
+        await message.reply_text(help_text, reply_markup=build_chats_keyboard(context))
+        return
+
+    await message.reply_text(help_text)
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not await is_trusted_admin(update, context):
+        await message.reply_text("Команда доступна только доверенным администраторам.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    if not store.list_schedules():
+        await message.reply_text("Пока нет настроенных чатов.")
+        return
+
+    await message.reply_text("Выберите чат:", reply_markup=build_chats_keyboard(context))
 
 
 async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -137,16 +242,236 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("Сначала назначьте меня администратором с правом ограничивать участников.")
         return
 
+    user = update.effective_user
+    if not user:
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    existing = store.get_schedule(chat.id)
+    if existing is None:
+        allowed, limit_text = check_can_add_chat(context, user.id)
+        if not allowed:
+            await message.reply_text(limit_text)
+            return
+
     try:
-        schedule = build_schedule_from_args(chat.id, chat.title or str(chat.id), context.args)
+        schedule = build_schedule_from_args(
+            chat.id,
+            chat.title or str(chat.id),
+            context.args,
+            existing=existing,
+            owner_user_id=existing.owner_user_id if existing and existing.owner_user_id else user.id,
+        )
     except ConfigError as exc:
         await message.reply_text(f"Не удалось сохранить расписание: {exc}")
         return
 
-    store: ScheduleStore = context.application.bot_data["store"]
     store.upsert_schedule(schedule)
     context.application.bot_data["chat_states"].pop(chat.id, None)
     await message.reply_text("Расписание сохранено.\n\n" + format_group_status(schedule, datetime.now(timezone.utc)))
+
+
+async def windows_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not context.args:
+        await message.reply_text(
+            "Формат: /windows 08:00-13:00 18:00-22:00\n"
+            "Или: /windows 08:00 13:00 18:00 22:00"
+        )
+        return
+
+    try:
+        windows = parse_windows(context.args)
+    except ConfigError as exc:
+        await message.reply_text(f"Не удалось обновить окна: {exc}")
+        return
+
+    user = update.effective_user
+    if user and len(windows) > 1 and not user_has_premium(context, user.id):
+        await message.reply_text(premium_required_text(context, "Несколько окон доступны в Premium."))
+        return
+
+    updated = group.with_updates(windows=windows)
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.upsert_schedule(updated)
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text("Окна обновлены.\n\n" + format_group_status(updated, datetime.now(timezone.utc)))
+
+
+async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not context.args:
+        await message.reply_text(
+            "Формат: /mode readonly|text\n"
+            "readonly - полный запрет\n"
+            "text - только текст без медиа и ссылок"
+        )
+        return
+
+    try:
+        close_mode = parse_close_mode(context.args[0])
+    except ConfigError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    user = update.effective_user
+    if user and close_mode != "readonly" and not user_has_premium(context, user.id):
+        await message.reply_text(premium_required_text(context, "Режим text доступен в Premium."))
+        return
+
+    updated = group.with_updates(close_mode=close_mode)
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.upsert_schedule(updated)
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text(
+        f"Режим закрытия: {CLOSE_MODE_LABELS[close_mode]}.\n\n"
+        + format_group_status(updated, datetime.now(timezone.utc))
+    )
+
+
+async def announce_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not context.args:
+        await message.reply_text("Формат: /announce on|off")
+        return
+
+    try:
+        announce = parse_bool_arg(context.args[0])
+    except ConfigError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    updated = group.with_updates(announce=announce)
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.upsert_schedule(updated)
+    state = "включены" if announce else "выключены"
+    await message.reply_text(f"Объявления при открытии/закрытии {state}.")
+
+
+async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await set_paused_command(update, context, paused=True)
+
+
+async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await set_paused_command(update, context, paused=False)
+
+
+async def set_paused_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    paused: bool,
+) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if await leave_if_unmanaged_and_untrusted(update, context):
+        return
+    if not await is_authorized_command_user(update, context):
+        await message.reply_text("Эта команда доступна только доверенным администраторам.")
+        return
+
+    try:
+        chat_id = resolve_target_chat_id(update, context.args)
+    except ValueError:
+        await message.reply_text("chat_id должен быть целым числом.")
+        return
+    if chat_id is None:
+        await message.reply_text("Укажите chat_id или вызовите команду внутри группового чата.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    group = store.get_schedule(chat_id)
+    if not group:
+        await message.reply_text(f"Чат {chat_id} не настроен.")
+        return
+
+    updated = group.with_updates(paused=paused)
+    store.upsert_schedule(updated)
+    if paused:
+        await message.reply_text(
+            f"Авторасписание для '{updated.title}' поставлено на паузу. "
+            "Ручные /open и /close продолжают работать."
+        )
+        return
+
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text(f"Авторасписание для '{updated.title}' снова активно.")
+
+
+async def whitelist_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+
+    if not context.args:
+        await message.reply_text(format_whitelist(group))
+        return
+
+    action = context.args[0].lower()
+    store: ScheduleStore = context.application.bot_data["store"]
+
+    if action in {"list", "show"}:
+        await message.reply_text(format_whitelist(group))
+        return
+
+    if action not in {"add", "remove", "del", "delete"}:
+        await message.reply_text("Формат: /whitelist add|remove|list <user_id>")
+        return
+
+    if len(context.args) != 2:
+        await message.reply_text("Формат: /whitelist add|remove <user_id>")
+        return
+
+    try:
+        user_id = int(context.args[1])
+    except ValueError:
+        await message.reply_text("user_id должен быть целым числом.")
+        return
+    if user_id <= 0:
+        await message.reply_text("user_id должен быть положительным числом.")
+        return
+
+    whitelist = set(group.whitelist)
+    if action == "add":
+        user = update.effective_user
+        if user and not user_has_premium(context, user.id):
+            await message.reply_text(premium_required_text(context, "Whitelist доступен в Premium."))
+            return
+        whitelist.add(user_id)
+        updated = group.with_updates(whitelist=frozenset(whitelist))
+        store.upsert_schedule(updated)
+        context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+        await message.reply_text(f"Пользователь {user_id} добавлен в whitelist.")
+        return
+
+    if user_id not in whitelist:
+        await message.reply_text(f"Пользователя {user_id} нет в whitelist.")
+        return
+
+    whitelist.remove(user_id)
+    updated = group.with_updates(whitelist=frozenset(whitelist))
+    store.upsert_schedule(updated)
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text(f"Пользователь {user_id} удален из whitelist.")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -196,7 +521,8 @@ async def chats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("Пока нет настроенных чатов.")
         return
 
-    await message.reply_text("\n".join(f"{item.title}: {item.chat_id}" for item in schedules))
+    lines = "\n".join(f"{item.title}: {item.chat_id}" for item in schedules)
+    await message.reply_text(lines, reply_markup=build_chats_keyboard(context))
 
 
 async def open_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -242,6 +568,7 @@ async def manual_state_command(
         await apply_chat_state(context.application, group, is_open, reason="manual command")
     except TelegramError as exc:
         LOGGER.exception("Failed to update chat permissions for %s", group.chat_id)
+        await notify_admins_about_error(context.application, group, exc)
         await message.reply_text(f"Не удалось изменить права чата: {exc.message}")
         return
 
@@ -379,11 +706,357 @@ async def reload_admins_command(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
 
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    if not await is_trusted_admin(update, context):
+        await query.edit_message_text(PRIVATE_STRANGER_REPLY)
+        return
+
+    payload = query.data[len(CALLBACK_PREFIX) :]
+    parts = payload.split(":")
+    action = parts[0]
+    store: ScheduleStore = context.application.bot_data["store"]
+
+    if action == "home":
+        await query.edit_message_text("Выберите чат:", reply_markup=build_chats_keyboard(context))
+        return
+
+    if action == "chat" and len(parts) == 2:
+        chat_id = int(parts[1])
+        group = store.get_schedule(chat_id)
+        if not group:
+            await query.edit_message_text("Чат больше не настроен.", reply_markup=build_chats_keyboard(context))
+            return
+        await query.edit_message_text(
+            format_group_status(group, datetime.now(timezone.utc)),
+            reply_markup=build_chat_actions_keyboard(chat_id, group.paused),
+        )
+        return
+
+    if action in {"open", "close", "pause", "resume", "status"} and len(parts) == 2:
+        chat_id = int(parts[1])
+        group = store.get_schedule(chat_id)
+        if not group:
+            await query.edit_message_text("Чат больше не настроен.", reply_markup=build_chats_keyboard(context))
+            return
+
+        if action == "status":
+            await query.edit_message_text(
+                format_group_status(group, datetime.now(timezone.utc)),
+                reply_markup=build_chat_actions_keyboard(chat_id, group.paused),
+            )
+            return
+
+        if action in {"pause", "resume"}:
+            updated = group.with_updates(paused=(action == "pause"))
+            store.upsert_schedule(updated)
+            if action == "resume":
+                context.application.bot_data["chat_states"].pop(chat_id, None)
+            text = (
+                f"Авторасписание для '{updated.title}' на паузе."
+                if updated.paused
+                else f"Авторасписание для '{updated.title}' снова активно."
+            )
+            await query.edit_message_text(
+                text + "\n\n" + format_group_status(updated, datetime.now(timezone.utc)),
+                reply_markup=build_chat_actions_keyboard(chat_id, updated.paused),
+            )
+            return
+
+        is_open = action == "open"
+        try:
+            await apply_chat_state(context.application, group, is_open, reason="menu")
+        except TelegramError as exc:
+            await notify_admins_about_error(context.application, group, exc)
+            await query.edit_message_text(
+                f"Не удалось изменить права: {exc.message}",
+                reply_markup=build_chat_actions_keyboard(chat_id, group.paused),
+            )
+            return
+
+        state = "открыт" if is_open else "закрыт"
+        fresh = store.get_schedule(chat_id) or group
+        await query.edit_message_text(
+            f"Чат '{fresh.title}' {state}.\n\n" + format_group_status(fresh, datetime.now(timezone.utc)),
+            reply_markup=build_chat_actions_keyboard(chat_id, fresh.paused),
+        )
+
+
 def refresh_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> frozenset[int]:
     store: ScheduleStore = context.application.bot_data["store"]
     admin_ids = store.list_admins()
     context.application.bot_data["admin_ids"] = admin_ids
     return admin_ids
+
+
+async def premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    if not await is_trusted_admin(update, context):
+        await message.reply_text("Команда доступна только доверенным администраторам.")
+        return
+
+    await message.reply_text(
+        format_premium_status(context, user.id),
+        reply_markup=build_premium_keyboard(context),
+    )
+
+
+async def premium_pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+    if not await is_trusted_admin(update, context):
+        await query.edit_message_text(PRIVATE_STRANGER_REPLY)
+        return
+    user = update.effective_user
+    if not user:
+        return
+    await send_premium_invoice(context, chat_id=user.id, user_id=user.id)
+
+
+async def paysupport_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    await message.reply_text(monetization.support_text)
+
+
+async def terms_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    await message.reply_text(monetization.terms_text)
+
+
+async def grant_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    if not is_seed_admin(context, user.id):
+        await message.reply_text("Выдавать Premium могут только владельцы бота (seed-админы).")
+        return
+    if len(context.args) not in {1, 2}:
+        await message.reply_text("Формат: /grant_premium <user_id> [days]")
+        return
+    try:
+        target_id = int(context.args[0])
+        days = int(context.args[1]) if len(context.args) == 2 else context.application.bot_data["monetization"].premium_days
+    except ValueError:
+        await message.reply_text("user_id и days должны быть целыми числами.")
+        return
+    if target_id <= 0 or days <= 0:
+        await message.reply_text("user_id и days должны быть положительными.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    current = store.get_premium_until(target_id)
+    new_until = extend_premium_until(current, days=days)
+    store.set_premium_until(target_id, new_until, source="grant")
+    await message.reply_text(
+        f"Premium для {target_id} выдан до {new_until.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}."
+    )
+
+
+async def revoke_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    if not is_seed_admin(context, user.id):
+        await message.reply_text("Отзывать Premium могут только владельцы бота (seed-админы).")
+        return
+    if len(context.args) != 1:
+        await message.reply_text("Формат: /revoke_premium <user_id>")
+        return
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        await message.reply_text("user_id должен быть целым числом.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    if store.clear_premium(target_id):
+        await message.reply_text(f"Premium для {target_id} отозван.")
+    else:
+        await message.reply_text(f"У пользователя {target_id} не было активного Premium.")
+
+
+async def precheckout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.pre_checkout_query
+    if not query:
+        return
+
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        await query.answer(ok=False, error_message="Монетизация выключена.")
+        return
+
+    parsed = parse_premium_payload(query.invoice_payload)
+    if parsed is None or parsed[0] != query.from_user.id:
+        await query.answer(ok=False, error_message="Некорректный счет.")
+        return
+    if query.currency != "XTR" or query.total_amount != monetization.stars_price:
+        await query.answer(ok=False, error_message="Неверная сумма оплаты.")
+        return
+    await query.answer(ok=True)
+
+
+async def successful_payment_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or not message.successful_payment:
+        return
+
+    payment = message.successful_payment
+    parsed = parse_premium_payload(payment.invoice_payload)
+    if parsed is None:
+        await message.reply_text("Платеж получен, но payload не распознан. Напишите /paysupport.")
+        return
+
+    payload_user_id, days = parsed
+    if payload_user_id != user.id:
+        await message.reply_text("Платеж не совпадает с пользователем. Напишите /paysupport.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    recorded = store.record_star_payment(
+        user_id=user.id,
+        payload=payment.invoice_payload,
+        currency=payment.currency,
+        total_amount=payment.total_amount,
+        telegram_payment_charge_id=payment.telegram_payment_charge_id,
+        provider_payment_charge_id=payment.provider_payment_charge_id,
+    )
+    if not recorded:
+        await message.reply_text("Этот платеж уже обработан.")
+        return
+
+    current = store.get_premium_until(user.id)
+    new_until = extend_premium_until(current, days=days)
+    store.set_premium_until(user.id, new_until, source="stars")
+    await message.reply_text(
+        "Оплата прошла успешно. Premium активен до "
+        f"{new_until.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}.\n"
+        f"Чек: {payment.telegram_payment_charge_id}"
+    )
+
+
+async def send_premium_invoice(context: ContextTypes.DEFAULT_TYPE, *, chat_id: int, user_id: int) -> None:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        await context.bot.send_message(chat_id=chat_id, text="Монетизация выключена на этом боте.")
+        return
+
+    payload = build_premium_payload(user_id, monetization.premium_days)
+    await context.bot.send_invoice(
+        chat_id=chat_id,
+        title=monetization.invoice_title,
+        description=monetization.invoice_description,
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=monetization.invoice_title, amount=monetization.stars_price)],
+    )
+
+
+def is_seed_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    seed_admin_ids: frozenset[int] = context.application.bot_data["seed_admin_ids"]
+    return user_id in seed_admin_ids
+
+
+def user_has_premium(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        return True
+    if is_seed_admin(context, user_id):
+        return True
+    store: ScheduleStore = context.application.bot_data["store"]
+    premium_until = store.get_premium_until(user_id)
+    return bool(premium_until and premium_until > datetime.now(timezone.utc))
+
+
+def check_can_add_chat(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[bool, str]:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        return True, ""
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    owned = store.count_schedules_for_owner(user_id)
+    has_premium = user_has_premium(context, user_id)
+    limit = monetization.premium_max_chats if has_premium else monetization.free_max_chats
+    if owned < limit:
+        return True, ""
+
+    if has_premium:
+        return False, f"Достигнут лимит Premium: {limit} чат(ов)."
+    return False, premium_required_text(
+        context,
+        f"На бесплатном тарифе доступно не больше {limit} чат(ов). Сейчас у вас: {owned}.",
+    )
+
+
+def premium_required_text(context: ContextTypes.DEFAULT_TYPE, reason: str) -> str:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    return (
+        f"{reason}\n\n"
+        f"Premium: {monetization.stars_price} ⭐ на {monetization.premium_days} дн.\n"
+        "Оформить: /premium"
+    )
+
+
+def format_premium_status(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    store: ScheduleStore = context.application.bot_data["store"]
+    owned = store.count_schedules_for_owner(user_id)
+
+    if not monetization.enabled:
+        return (
+            "Монетизация выключена. Все функции доступны без оплаты.\n"
+            f"Ваших чатов: {owned}."
+        )
+
+    if is_seed_admin(context, user_id):
+        return (
+            "Вы владелец бота (seed-админ): Premium без ограничений.\n"
+            f"Ваших чатов: {owned}/{monetization.premium_max_chats}."
+        )
+
+    premium_until = store.get_premium_until(user_id)
+    if premium_until and premium_until > datetime.now(timezone.utc):
+        return (
+            "Статус: Premium\n"
+            f"Действует до: {premium_until.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}\n"
+            f"Чатов: {owned}/{monetization.premium_max_chats}\n"
+            "Доступно: несколько окон, режим text, whitelist."
+        )
+
+    return (
+        "Статус: Free\n"
+        f"Чатов: {owned}/{monetization.free_max_chats}\n"
+        f"Premium: {monetization.stars_price} ⭐ / {monetization.premium_days} дн.\n"
+        "В Premium: больше чатов, несколько окон, режим text, whitelist.\n"
+        "Оплата звездами Telegram (XTR)."
+    )
+
+
+def build_premium_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup | None:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"Купить Premium · {monetization.stars_price} ⭐", callback_data=PAY_CALLBACK_PREMIUM)]]
+    )
 
 
 def parse_user_id_arg(args: list[str] | tuple[str, ...]) -> int:
@@ -443,14 +1116,18 @@ async def enforce_schedules(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = datetime.now(timezone.utc)
 
     for group in store.list_schedules():
+        if group.paused:
+            continue
+
         desired_state = group.is_open_at(now)
         if context.application.bot_data["chat_states"].get(group.chat_id) == desired_state:
             continue
 
         try:
             await apply_chat_state(context.application, group, desired_state, reason="schedule")
-        except TelegramError:
+        except TelegramError as exc:
             LOGGER.exception("Failed to enforce schedule for chat %s", group.chat_id)
+            await notify_admins_about_error(context.application, group, exc)
 
 
 async def apply_chat_state(
@@ -462,31 +1139,123 @@ async def apply_chat_state(
 ) -> None:
     await application.bot.set_chat_permissions(
         chat_id=group.chat_id,
-        permissions=build_permissions(is_open),
+        permissions=build_permissions(is_open, close_mode=group.close_mode),
         use_independent_chat_permissions=True,
     )
+    await sync_whitelist_permissions(application, group)
     application.bot_data["chat_states"][group.chat_id] = is_open
     LOGGER.info(
         "Chat %s (%s) permissions changed to %s by %s",
         group.chat_id,
         group.title,
-        "open" if is_open else "closed",
+        "open" if is_open else f"closed/{group.close_mode}",
         reason,
     )
+    if group.announce:
+        await send_state_announcement(application, group, is_open=is_open)
 
 
-def build_permissions(is_open: bool) -> ChatPermissions:
+async def sync_whitelist_permissions(
+    application: Application,
+    group: ChatSchedule,
+) -> None:
+    if not group.whitelist:
+        return
+
+    # Whitelist users get explicit send rights so they can write while the chat
+    # is closed. Passing all-true permissions also lifts prior restrictions.
+    permissions = build_permissions(True, close_mode=group.close_mode)
+    for user_id in group.whitelist:
+        try:
+            await application.bot.restrict_chat_member(
+                chat_id=group.chat_id,
+                user_id=user_id,
+                permissions=permissions,
+            )
+        except TelegramError:
+            LOGGER.exception(
+                "Failed to sync whitelist user %s in chat %s",
+                user_id,
+                group.chat_id,
+            )
+
+
+async def send_state_announcement(
+    application: Application,
+    group: ChatSchedule,
+    *,
+    is_open: bool,
+) -> None:
+    if is_open:
+        text = f"Чат открыт по расписанию ({group.timezone.key})."
+    else:
+        text = (
+            f"Чат закрыт ({CLOSE_MODE_LABELS[group.close_mode]}). "
+            f"Часовой пояс: {group.timezone.key}."
+        )
+    try:
+        await application.bot.send_message(chat_id=group.chat_id, text=text)
+    except TelegramError:
+        LOGGER.exception("Failed to announce state change in chat %s", group.chat_id)
+
+
+async def notify_admins_about_error(
+    application: Application,
+    group: ChatSchedule,
+    error: TelegramError,
+) -> None:
+    admin_ids: frozenset[int] = application.bot_data["admin_ids"]
+    text = (
+        f"Не удалось изменить права чата '{group.title}' ({group.chat_id}): "
+        f"{error.message}"
+    )
+    for admin_id in admin_ids:
+        try:
+            await application.bot.send_message(chat_id=admin_id, text=text)
+        except TelegramError:
+            LOGGER.exception("Failed to notify admin %s about permission error", admin_id)
+
+
+def build_permissions(is_open: bool, *, close_mode: str = "readonly") -> ChatPermissions:
+    if is_open:
+        return ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=True,
+            can_send_documents=True,
+            can_send_photos=True,
+            can_send_videos=True,
+            can_send_video_notes=True,
+            can_send_voice_notes=True,
+            can_send_polls=True,
+            can_send_other_messages=True,
+            can_add_web_page_previews=True,
+        )
+
+    if close_mode == "text":
+        return ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=False,
+            can_send_documents=False,
+            can_send_photos=False,
+            can_send_videos=False,
+            can_send_video_notes=False,
+            can_send_voice_notes=False,
+            can_send_polls=False,
+            can_send_other_messages=False,
+            can_add_web_page_previews=False,
+        )
+
     return ChatPermissions(
-        can_send_messages=is_open,
-        can_send_audios=is_open,
-        can_send_documents=is_open,
-        can_send_photos=is_open,
-        can_send_videos=is_open,
-        can_send_video_notes=is_open,
-        can_send_voice_notes=is_open,
-        can_send_polls=is_open,
-        can_send_other_messages=is_open,
-        can_add_web_page_previews=is_open,
+        can_send_messages=False,
+        can_send_audios=False,
+        can_send_documents=False,
+        can_send_photos=False,
+        can_send_videos=False,
+        can_send_video_notes=False,
+        can_send_voice_notes=False,
+        can_send_polls=False,
+        can_send_other_messages=False,
+        can_add_web_page_previews=False,
     )
 
 
@@ -500,6 +1269,60 @@ def schedule_enforcement(application: Application) -> None:
         first=1,
         name="enforce_schedules",
     )
+
+
+def build_chats_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    store: ScheduleStore = context.application.bot_data["store"]
+    rows = [
+        [InlineKeyboardButton(text=f"{item.title}", callback_data=f"{CALLBACK_PREFIX}chat:{item.chat_id}")]
+        for item in store.list_schedules()
+    ]
+    return InlineKeyboardMarkup(rows or [[InlineKeyboardButton(text="Нет чатов", callback_data=f"{CALLBACK_PREFIX}home")]])
+
+
+def build_chat_actions_keyboard(chat_id: int, paused: bool) -> InlineKeyboardMarkup:
+    pause_label = "Resume" if paused else "Pause"
+    pause_action = "resume" if paused else "pause"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Open", callback_data=f"{CALLBACK_PREFIX}open:{chat_id}"),
+                InlineKeyboardButton("Close", callback_data=f"{CALLBACK_PREFIX}close:{chat_id}"),
+            ],
+            [
+                InlineKeyboardButton("Status", callback_data=f"{CALLBACK_PREFIX}status:{chat_id}"),
+                InlineKeyboardButton(pause_label, callback_data=f"{CALLBACK_PREFIX}{pause_action}:{chat_id}"),
+            ],
+            [InlineKeyboardButton("Все чаты", callback_data=f"{CALLBACK_PREFIX}home")],
+        ]
+    )
+
+
+async def require_managed_group_for_settings(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> ChatSchedule | None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat:
+        return None
+    if chat.type not in GROUP_CHAT_TYPES:
+        await message.reply_text("Эту команду нужно вызвать внутри группового чата.")
+        return None
+    if not await is_trusted_group_admin(update, context):
+        store: ScheduleStore = context.application.bot_data["store"]
+        if store.get_schedule(chat.id):
+            await message.reply_text("Только доверенный администратор может настраивать чат.")
+        else:
+            await reject_untrusted_group(update, context, "Только доверенный администратор может настраивать чат.")
+        return None
+
+    store = context.application.bot_data["store"]
+    group = store.get_schedule(chat.id)
+    if not group:
+        await message.reply_text("Сначала выполните /setup для этого чата.")
+        return None
+    return group
 
 
 async def is_authorized_command_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -577,7 +1400,14 @@ async def safe_send_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, te
         LOGGER.exception("Failed to send message to chat %s", chat_id)
 
 
-def build_schedule_from_args(chat_id: int, title: str, args: list[str] | tuple[str, ...]) -> ChatSchedule:
+def build_schedule_from_args(
+    chat_id: int,
+    title: str,
+    args: list[str] | tuple[str, ...],
+    *,
+    existing: ChatSchedule | None = None,
+    owner_user_id: int | None = None,
+) -> ChatSchedule:
     try:
         open_at = parse_time(args[0])
         close_at = parse_time(args[1])
@@ -592,9 +1422,13 @@ def build_schedule_from_args(chat_id: int, title: str, args: list[str] | tuple[s
         chat_id=chat_id,
         title=title,
         timezone=timezone,
-        open_at=open_at,
-        close_at=close_at,
+        windows=(TimeWindow(open_at=open_at, close_at=close_at),),
         days=days,
+        close_mode=existing.close_mode if existing else "readonly",
+        paused=existing.paused if existing else False,
+        announce=existing.announce if existing else True,
+        whitelist=existing.whitelist if existing else frozenset(),
+        owner_user_id=owner_user_id if owner_user_id is not None else (existing.owner_user_id if existing else None),
     )
 
 
@@ -615,14 +1449,29 @@ def resolve_target_chat_id(update: Update, args: list[str] | tuple[str, ...]) ->
     return None
 
 
+def format_whitelist(group: ChatSchedule) -> str:
+    if not group.whitelist:
+        return "Whitelist пуст. Формат: /whitelist add <user_id>"
+    users = ", ".join(str(user_id) for user_id in sorted(group.whitelist))
+    return f"Whitelist ({len(group.whitelist)}): {users}"
+
+
 def format_group_status(group: ChatSchedule, now: datetime) -> str:
-    state = "открыт" if group.is_open_at(now) else "закрыт"
+    schedule_state = "открыт" if group.is_open_at(now) else "закрыт"
     days = ", ".join(WEEKDAY_NAMES[day] for day in sorted(group.days))
+    windows = ", ".join(window.format() for window in group.windows)
+    paused = "да" if group.paused else "нет"
+    announce = "да" if group.announce else "нет"
+    whitelist = ", ".join(str(user_id) for user_id in sorted(group.whitelist)) or "—"
     return (
         f"{group.title} ({group.chat_id})\n"
-        f"Сейчас по расписанию: {state}\n"
-        f"Время: {group.open_at:%H:%M}-{group.close_at:%H:%M} {group.timezone.key}\n"
-        f"Дни недели: {days}"
+        f"Сейчас по расписанию: {schedule_state}\n"
+        f"Пауза авторежима: {paused}\n"
+        f"Окна: {windows} {group.timezone.key}\n"
+        f"Дни недели: {days}\n"
+        f"Режим закрытия: {CLOSE_MODE_LABELS[group.close_mode]}\n"
+        f"Объявления: {announce}\n"
+        f"Whitelist: {whitelist}"
     )
 
 

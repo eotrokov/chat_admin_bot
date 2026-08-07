@@ -1,0 +1,22 @@
+services:
+  bot:
+    build: .
+    image: telegram-admin-bot:latest
+    container_name: telegram-admin-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BOT_ADMINS_FILE: /app/config/admins.json
+      BOT_DB: /app/data/bot.sqlite3
+    volumes:
+      - ./config/admins.json:/app/config/admins.json
+      - bot-data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  bot-data:

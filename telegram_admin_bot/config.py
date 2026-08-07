@@ -32,9 +32,37 @@ DAY_ALIASES = {
     "вс": 6,
 }
 
+CLOSE_MODES = frozenset({"readonly", "text"})
+CLOSE_MODE_LABELS = {
+    "readonly": "полный запрет сообщений",
+    "text": "только текст (без медиа и ссылок)",
+}
+DEFAULT_CLOSE_MODE = "readonly"
+
 
 class ConfigError(ValueError):
     """Raised when the bot configuration cannot be parsed."""
+
+
+@dataclass(frozen=True)
+class TimeWindow:
+    open_at: time
+    close_at: time
+
+    def contains(self, current_day: int, current_time: time, days: frozenset[int]) -> bool:
+        if self.open_at == self.close_at:
+            return current_day in days
+
+        if self.open_at < self.close_at:
+            return current_day in days and self.open_at <= current_time < self.close_at
+
+        previous_day = (current_day - 1) % 7
+        return (current_day in days and current_time >= self.open_at) or (
+            previous_day in days and current_time < self.close_at
+        )
+
+    def format(self) -> str:
+        return f"{self.open_at:%H:%M}-{self.close_at:%H:%M}"
 
 
 @dataclass(frozen=True)
@@ -42,25 +70,49 @@ class ChatSchedule:
     chat_id: int
     title: str
     timezone: ZoneInfo
-    open_at: time
-    close_at: time
+    windows: tuple[TimeWindow, ...]
     days: frozenset[int]
+    close_mode: str = DEFAULT_CLOSE_MODE
+    paused: bool = False
+    announce: bool = True
+    whitelist: frozenset[int] = frozenset()
+    owner_user_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.windows:
+            raise ConfigError("Schedule must contain at least one time window")
+        if self.close_mode not in CLOSE_MODES:
+            raise ConfigError(f"Unknown close mode: {self.close_mode}")
+
+    @property
+    def open_at(self) -> time:
+        return self.windows[0].open_at
+
+    @property
+    def close_at(self) -> time:
+        return self.windows[0].close_at
 
     def is_open_at(self, now: datetime) -> bool:
         local_now = now.astimezone(self.timezone)
         current_time = local_now.time().replace(second=0, microsecond=0)
         current_day = local_now.weekday()
+        return any(window.contains(current_day, current_time, self.days) for window in self.windows)
 
-        if self.open_at == self.close_at:
-            return current_day in self.days
-
-        if self.open_at < self.close_at:
-            return current_day in self.days and self.open_at <= current_time < self.close_at
-
-        previous_day = (current_day - 1) % 7
-        return (current_day in self.days and current_time >= self.open_at) or (
-            previous_day in self.days and current_time < self.close_at
-        )
+    def with_updates(self, **changes: object) -> ChatSchedule:
+        data = {
+            "chat_id": self.chat_id,
+            "title": self.title,
+            "timezone": self.timezone,
+            "windows": self.windows,
+            "days": self.days,
+            "close_mode": self.close_mode,
+            "paused": self.paused,
+            "announce": self.announce,
+            "whitelist": self.whitelist,
+            "owner_user_id": self.owner_user_id,
+        }
+        data.update(changes)
+        return ChatSchedule(**data)  # type: ignore[arg-type]
 
 
 def load_admin_ids(path: str | Path) -> frozenset[int]:
@@ -115,3 +167,52 @@ def parse_days(values: object) -> frozenset[int]:
     if not days:
         raise ConfigError("'days' must contain at least one weekday")
     return frozenset(days)
+
+
+def parse_close_mode(value: str) -> str:
+    mode = value.strip().lower()
+    aliases = {
+        "readonly": "readonly",
+        "full": "readonly",
+        "mute": "readonly",
+        "closed": "readonly",
+        "text": "text",
+        "text_only": "text",
+        "no_media": "text",
+        "media": "text",
+    }
+    parsed = aliases.get(mode)
+    if parsed is None:
+        raise ConfigError("Close mode must be 'readonly' or 'text'")
+    return parsed
+
+
+def parse_bool_arg(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "on", "yes", "да", "вкл"}:
+        return True
+    if normalized in {"0", "false", "off", "no", "нет", "выкл"}:
+        return False
+    raise ConfigError("Use on/off (или да/нет)")
+
+
+def parse_windows(values: Iterable[str]) -> tuple[TimeWindow, ...]:
+    tokens = list(values)
+    if not tokens:
+        raise ConfigError("Specify at least one window as HH:MM-HH:MM or pairs HH:MM HH:MM")
+
+    windows: list[TimeWindow] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if "-" in token and token.count(":") >= 2:
+            open_raw, close_raw = token.split("-", 1)
+            windows.append(TimeWindow(open_at=parse_time(open_raw), close_at=parse_time(close_raw)))
+            index += 1
+            continue
+        if index + 1 >= len(tokens):
+            raise ConfigError("Window times must be pairs: HH:MM HH:MM or HH:MM-HH:MM")
+        windows.append(TimeWindow(open_at=parse_time(token), close_at=parse_time(tokens[index + 1])))
+        index += 2
+
+    return tuple(windows)
