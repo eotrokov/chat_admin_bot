@@ -61,7 +61,7 @@ LOG_LEVEL=INFO
 | `BOT_DB` | Путь к SQLite-файлу, где бот хранит расписания чатов и администраторов. |
 | `CHECK_INTERVAL_SECONDS` | Как часто проверять расписание. Минимум 10 секунд. |
 | `LOG_LEVEL` | Уровень логирования: `INFO`, `DEBUG`, `WARNING`. |
-| `MONETIZATION_ENABLED` | Включить freemium и оплату Stars (`true`/`false`). По умолчанию `false`. |
+| `MONETIZATION_ENABLED` | Включить freemium и оплату Stars (`true`/`false`). По умолчанию `true`. |
 | `PREMIUM_STARS_PRICE` | Цена Premium в Telegram Stars (XTR). |
 | `PREMIUM_DAYS` | На сколько дней выдается Premium за оплату. |
 | `FREE_MAX_CHATS` | Лимит чатов на Free. |
@@ -185,15 +185,15 @@ docker run --env-file .env \
 
 ## Монетизация (Telegram Stars)
 
-По умолчанию выключена (`MONETIZATION_ENABLED=false`) — все функции доступны как раньше.
-
-Если включить:
+Включена по умолчанию (`MONETIZATION_ENABLED=true`).
 
 - seed-админы из `config/admins.json` всегда на Premium без оплаты;
 - Free: лимит чатов (`FREE_MAX_CHATS`), одно окно, режим `readonly`;
 - Premium: больше чатов, `/windows` с несколькими окнами, `/mode text`, `/whitelist`;
 - оплата через счет в Stars (`/premium`), чеки пишутся в SQLite;
 - обязательные команды `/paysupport` и `/terms` доступны всем.
+
+Чтобы выключить: `MONETIZATION_ENABLED=false`.
 
 ## Формат `/setup`
 

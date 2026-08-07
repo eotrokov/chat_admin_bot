@@ -37,7 +37,7 @@ class MonetizationConfig:
 
 def load_monetization_config() -> MonetizationConfig:
     return MonetizationConfig(
-        enabled=_env_bool("MONETIZATION_ENABLED", default=False),
+        enabled=_env_bool("MONETIZATION_ENABLED", default=True),
         stars_price=_env_int("PREMIUM_STARS_PRICE", DEFAULT_STARS_PRICE, minimum=1),
         premium_days=_env_int("PREMIUM_DAYS", DEFAULT_PREMIUM_DAYS, minimum=1),
         free_max_chats=_env_int("FREE_MAX_CHATS", DEFAULT_FREE_MAX_CHATS, minimum=0),
