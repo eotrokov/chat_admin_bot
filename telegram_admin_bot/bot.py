@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import logging
 import os
 from pathlib import Path
@@ -41,8 +40,9 @@ def main() -> None:
         raise SystemExit("TELEGRAM_BOT_TOKEN environment variable is required")
 
     admins_path = Path(os.environ.get("BOT_ADMINS_FILE", "config/admins.json"))
-    admin_ids = load_admin_ids(admins_path)
+    seed_admin_ids = load_admin_ids(admins_path)
     store = ScheduleStore(os.environ.get("BOT_DB", "data/bot.sqlite3"))
+    admin_ids = store.ensure_admins(seed_admin_ids)
     check_interval = parse_check_interval(os.environ.get("CHECK_INTERVAL_SECONDS"))
 
     application = ApplicationBuilder().token(token).build()
@@ -63,6 +63,9 @@ def main() -> None:
     application.add_handler(CommandHandler("close", close_command))
     application.add_handler(CommandHandler("remove", remove_command))
     application.add_handler(CommandHandler("leave", leave_command))
+    application.add_handler(CommandHandler("admins", admins_command))
+    application.add_handler(CommandHandler("add_admin", add_admin_command))
+    application.add_handler(CommandHandler("remove_admin", remove_admin_command))
     application.add_handler(CommandHandler("reload_admins", reload_admins_command))
     application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unmanaged_group_command))
     application.add_handler(
@@ -121,7 +124,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/open - открыть текущий чат вручную\n"
         "/close - закрыть текущий чат вручную\n"
         "/leave - удалить чат из управления и выйти\n\n"
-        "В личке доверенным администраторам доступны /chats, /remove <chat_id>, /reload_admins."
+        "В личке доверенным администраторам доступны:\n"
+        "/chats, /remove <chat_id>, /admins, /add_admin <user_id>, "
+        "/remove_admin <user_id>, /reload_admins."
         f"{bootstrap_note}",
         parse_mode="Markdown",
     )
@@ -314,18 +319,79 @@ async def maybe_bootstrap_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int
     if user_id == PLACEHOLDER_ADMIN_ID:
         return ""
 
-    admins_path: Path = context.application.bot_data["admins_path"]
-    payload = {"admin_user_ids": [user_id]}
-    admins_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    context.application.bot_data["admin_ids"] = frozenset({user_id})
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.add_admin(user_id)
+    store.remove_admin(PLACEHOLDER_ADMIN_ID)
+    context.application.bot_data["admin_ids"] = store.list_admins()
     LOGGER.info("Bootstrapped trusted admin from placeholder: %s", user_id)
     return (
         "\nВы зарегистрированы как первый доверенный администратор. "
         "Теперь можно добавлять бота в группы и выполнять /setup."
     )
+
+
+async def admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not await is_trusted_admin(update, context):
+        await message.reply_text("Команда доступна только доверенным администраторам.")
+        return
+
+    admin_ids = sorted(context.application.bot_data["admin_ids"])
+    lines = "\n".join(str(admin_id) for admin_id in admin_ids)
+    await message.reply_text(f"Доверенные администраторы ({len(admin_ids)}):\n{lines}")
+
+
+async def add_admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not await is_trusted_admin(update, context):
+        await message.reply_text("Команда доступна только доверенным администраторам.")
+        return
+
+    try:
+        user_id = parse_user_id_arg(context.args)
+    except ValueError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    added = store.add_admin(user_id)
+    refresh_admin_ids(context)
+    if added:
+        await message.reply_text(f"Администратор {user_id} добавлен.")
+    else:
+        await message.reply_text(f"Пользователь {user_id} уже является доверенным администратором.")
+
+
+async def remove_admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not await is_trusted_admin(update, context):
+        await message.reply_text("Команда доступна только доверенным администраторам.")
+        return
+
+    try:
+        user_id = parse_user_id_arg(context.args)
+    except ValueError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    admin_ids: frozenset[int] = context.application.bot_data["admin_ids"]
+    if user_id not in admin_ids:
+        await message.reply_text(f"Пользователь {user_id} не является доверенным администратором.")
+        return
+    if len(admin_ids) <= 1:
+        await message.reply_text("Нельзя удалить последнего доверенного администратора.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.remove_admin(user_id)
+    refresh_admin_ids(context)
+    await message.reply_text(f"Администратор {user_id} удален.")
 
 
 async def reload_admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -337,14 +403,38 @@ async def reload_admins_command(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     admins_path: Path = context.application.bot_data["admins_path"]
+    store: ScheduleStore = context.application.bot_data["store"]
     try:
-        admin_ids = load_admin_ids(admins_path)
+        seed_admin_ids = load_admin_ids(admins_path)
     except ConfigError as exc:
         await message.reply_text(f"Список администраторов не загружен: {exc}")
         return
 
+    admin_ids = store.ensure_admins(seed_admin_ids)
     context.application.bot_data["admin_ids"] = admin_ids
-    await message.reply_text(f"Список доверенных администраторов обновлен: {len(admin_ids)}.")
+    await message.reply_text(
+        "Список доверенных администраторов обновлен из файла и базы: "
+        f"{len(admin_ids)}."
+    )
+
+
+def refresh_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> frozenset[int]:
+    store: ScheduleStore = context.application.bot_data["store"]
+    admin_ids = store.list_admins()
+    context.application.bot_data["admin_ids"] = admin_ids
+    return admin_ids
+
+
+def parse_user_id_arg(args: list[str] | tuple[str, ...]) -> int:
+    if len(args) != 1:
+        raise ValueError("Формат: /add_admin <user_id> или /remove_admin <user_id>")
+    try:
+        user_id = int(args[0])
+    except ValueError as exc:
+        raise ValueError("user_id должен быть целым числом.") from exc
+    if user_id <= 0:
+        raise ValueError("user_id должен быть положительным числом.")
+    return user_id
 
 
 async def closed_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
