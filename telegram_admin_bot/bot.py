@@ -41,9 +41,11 @@ from telegram_admin_bot.config import (
 )
 from telegram_admin_bot.monetization import (
     MonetizationConfig,
+    build_closed_dm_payload,
     build_premium_payload,
     extend_premium_until,
     load_monetization_config,
+    parse_closed_dm_payload,
     parse_premium_payload,
 )
 from telegram_admin_bot.storage import ScheduleStore
@@ -58,6 +60,9 @@ DEFAULT_CHECK_INTERVAL_SECONDS = 60
 PRIVATE_STRANGER_REPLY = "Привет. Давай дружить!"
 CALLBACK_PREFIX = "menu:"
 PAY_CALLBACK_PREMIUM = "pay:premium"
+PAY_CALLBACK_CLOSED_DM_PREFIX = "pay:closed_dm:"
+CLOSED_CHAT_DM = "привет, ты че охуел? ты время видел?"
+MAX_CLOSED_DM_LENGTH = 500
 
 
 def main() -> None:
@@ -108,15 +113,26 @@ def main() -> None:
     application.add_handler(CommandHandler("reload_admins", reload_admins_command))
     application.add_handler(CommandHandler("premium", premium_command))
     application.add_handler(CommandHandler("buy", premium_command))
+    application.add_handler(CommandHandler("closed_dm", closed_dm_command))
+    application.add_handler(CommandHandler("set_closed_dm", set_closed_dm_command))
     application.add_handler(CommandHandler("paysupport", paysupport_command))
     application.add_handler(CommandHandler("terms", terms_command))
     application.add_handler(CommandHandler("grant_premium", grant_premium_command))
     application.add_handler(CommandHandler("revoke_premium", revoke_premium_command))
     application.add_handler(CallbackQueryHandler(menu_callback, pattern=f"^{CALLBACK_PREFIX}"))
     application.add_handler(CallbackQueryHandler(premium_pay_callback, pattern=f"^{PAY_CALLBACK_PREMIUM}$"))
+    application.add_handler(
+        CallbackQueryHandler(closed_dm_pay_callback, pattern=f"^{PAY_CALLBACK_CLOSED_DM_PREFIX}")
+    )
     application.add_handler(PreCheckoutQueryHandler(precheckout_callback))
     application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_handler))
     application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unmanaged_group_command))
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            closed_chat_message,
+        )
+    )
     application.add_error_handler(error_handler)
 
     schedule_enforcement(application)
@@ -185,6 +201,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/announce on|off - сообщения при открытии/закрытии\n"
         "/pause /resume - пауза авторасписания\n"
         "/whitelist add|remove|list <user_id> - кто может писать ночью\n"
+        "/closed_dm - текст лички при закрытии чата\n"
+        "/set_closed_dm <текст> - сменить текст лички (после покупки)\n"
         "/status /open /close /leave\n\n"
         "В личке:\n"
         "/menu - кнопки управления чатами\n"
@@ -822,6 +840,110 @@ async def premium_pay_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     await send_premium_invoice(context, chat_id=user.id, user_id=user.id)
 
 
+async def closed_dm_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    preview = format_closed_chat_dm(group)
+    unlocked = user_can_edit_closed_dm(context, group, update.effective_user.id if update.effective_user else 0)
+    status = "разблокировано" if unlocked else "заблокировано"
+    text = (
+        f"Текст лички при закрытом чате ({status}):\n\n"
+        f"{preview}\n\n"
+        f"Сменить: /set_closed_dm <текст>\n"
+        f"Сбросить: /set_closed_dm reset"
+    )
+    markup = None
+    if not unlocked and monetization.enabled:
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"Разблокировать · {monetization.closed_dm_stars_price} ⭐",
+                        callback_data=f"{PAY_CALLBACK_CLOSED_DM_PREFIX}{group.chat_id}",
+                    )
+                ]
+            ]
+        )
+        text += f"\n\nРазблокировка: {monetization.closed_dm_stars_price} ⭐ за этот чат."
+    await message.reply_text(text, reply_markup=markup)
+
+
+async def set_closed_dm_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not user_can_edit_closed_dm(context, group, user.id):
+        monetization: MonetizationConfig = context.application.bot_data["monetization"]
+        await message.reply_text(
+            "Смена текста лички закрыта.\n"
+            f"Разблокировка: {monetization.closed_dm_stars_price} ⭐ — откройте /closed_dm."
+        )
+        return
+    if not context.args:
+        await message.reply_text("Формат: /set_closed_dm <текст> или /set_closed_dm reset")
+        return
+
+    raw = " ".join(context.args).strip()
+    store: ScheduleStore = context.application.bot_data["store"]
+    if raw.lower() in {"reset", "default", "сброс"}:
+        updated = group.with_updates(closed_dm_text=None)
+        store.upsert_schedule(updated)
+        await message.reply_text("Текст лички сброшен на стандартный.\n\n" + format_closed_chat_dm(updated))
+        return
+
+    if len(raw) > MAX_CLOSED_DM_LENGTH:
+        await message.reply_text(f"Слишком длинный текст. Максимум {MAX_CLOSED_DM_LENGTH} символов.")
+        return
+
+    updated = group.with_updates(closed_dm_text=raw)
+    store.upsert_schedule(updated)
+    await message.reply_text("Текст лички обновлён.\n\n" + format_closed_chat_dm(updated))
+
+
+async def closed_dm_pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+    if not await is_trusted_admin(update, context):
+        await query.edit_message_text(PRIVATE_STRANGER_REPLY)
+        return
+    user = update.effective_user
+    if not user:
+        return
+    try:
+        target_chat_id = int(query.data[len(PAY_CALLBACK_CLOSED_DM_PREFIX) :])
+    except ValueError:
+        await query.edit_message_text("Некорректный чат для оплаты.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    group = store.get_schedule(target_chat_id)
+    if not group:
+        await query.edit_message_text("Чат больше не настроен.")
+        return
+    if user_can_edit_closed_dm(context, group, user.id):
+        await query.edit_message_text("Смена текста для этого чата уже разблокирована. /set_closed_dm <текст>")
+        return
+
+    await send_closed_dm_invoice(
+        context,
+        invoice_chat_id=query.message.chat_id if query.message else user.id,
+        user_id=user.id,
+        target_chat_id=target_chat_id,
+    )
+
+
 async def paysupport_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message:
@@ -902,14 +1024,34 @@ async def precheckout_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.answer(ok=False, error_message="Монетизация выключена.")
         return
 
-    parsed = parse_premium_payload(query.invoice_payload)
-    if parsed is None or parsed[0] != query.from_user.id:
-        await query.answer(ok=False, error_message="Некорректный счет.")
+    premium = parse_premium_payload(query.invoice_payload)
+    if premium is not None:
+        if premium[0] != query.from_user.id:
+            await query.answer(ok=False, error_message="Некорректный счет.")
+            return
+        if query.currency != "XTR" or query.total_amount != monetization.stars_price:
+            await query.answer(ok=False, error_message="Неверная сумма оплаты.")
+            return
+        await query.answer(ok=True)
         return
-    if query.currency != "XTR" or query.total_amount != monetization.stars_price:
-        await query.answer(ok=False, error_message="Неверная сумма оплаты.")
+
+    closed_dm = parse_closed_dm_payload(query.invoice_payload)
+    if closed_dm is not None:
+        user_id, target_chat_id = closed_dm
+        if user_id != query.from_user.id:
+            await query.answer(ok=False, error_message="Некорректный счет.")
+            return
+        store: ScheduleStore = context.application.bot_data["store"]
+        if not store.get_schedule(target_chat_id):
+            await query.answer(ok=False, error_message="Чат больше не настроен.")
+            return
+        if query.currency != "XTR" or query.total_amount != monetization.closed_dm_stars_price:
+            await query.answer(ok=False, error_message="Неверная сумма оплаты.")
+            return
+        await query.answer(ok=True)
         return
-    await query.answer(ok=True)
+
+    await query.answer(ok=False, error_message="Неизвестный тип счета.")
 
 
 async def successful_payment_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -919,16 +1061,6 @@ async def successful_payment_handler(update: Update, context: ContextTypes.DEFAU
         return
 
     payment = message.successful_payment
-    parsed = parse_premium_payload(payment.invoice_payload)
-    if parsed is None:
-        await message.reply_text("Платеж получен, но payload не распознан. Напишите /paysupport.")
-        return
-
-    payload_user_id, days = parsed
-    if payload_user_id != user.id:
-        await message.reply_text("Платеж не совпадает с пользователем. Напишите /paysupport.")
-        return
-
     store: ScheduleStore = context.application.bot_data["store"]
     recorded = store.record_star_payment(
         user_id=user.id,
@@ -942,14 +1074,42 @@ async def successful_payment_handler(update: Update, context: ContextTypes.DEFAU
         await message.reply_text("Этот платеж уже обработан.")
         return
 
-    current = store.get_premium_until(user.id)
-    new_until = extend_premium_until(current, days=days)
-    store.set_premium_until(user.id, new_until, source="stars")
-    await message.reply_text(
-        "Оплата прошла успешно. Premium активен до "
-        f"{new_until.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}.\n"
-        f"Чек: {payment.telegram_payment_charge_id}"
-    )
+    premium = parse_premium_payload(payment.invoice_payload)
+    if premium is not None:
+        payload_user_id, days = premium
+        if payload_user_id != user.id:
+            await message.reply_text("Платеж не совпадает с пользователем. Напишите /paysupport.")
+            return
+        current = store.get_premium_until(user.id)
+        new_until = extend_premium_until(current, days=days)
+        store.set_premium_until(user.id, new_until, source="stars")
+        await message.reply_text(
+            "Оплата прошла успешно. Premium активен до "
+            f"{new_until.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}.\n"
+            f"Чек: {payment.telegram_payment_charge_id}"
+        )
+        return
+
+    closed_dm = parse_closed_dm_payload(payment.invoice_payload)
+    if closed_dm is not None:
+        payload_user_id, target_chat_id = closed_dm
+        if payload_user_id != user.id:
+            await message.reply_text("Платеж не совпадает с пользователем. Напишите /paysupport.")
+            return
+        group = store.get_schedule(target_chat_id)
+        if not group:
+            await message.reply_text("Оплата получена, но чат уже удалён. Напишите /paysupport.")
+            return
+        updated = group.with_updates(closed_dm_unlocked=True)
+        store.upsert_schedule(updated)
+        await message.reply_text(
+            f"Готово! Смена текста лички для '{updated.title}' разблокирована.\n"
+            "Задайте текст: /set_closed_dm <текст>\n"
+            f"Чек: {payment.telegram_payment_charge_id}"
+        )
+        return
+
+    await message.reply_text("Платеж получен, но payload не распознан. Напишите /paysupport.")
 
 
 async def send_premium_invoice(context: ContextTypes.DEFAULT_TYPE, *, chat_id: int, user_id: int) -> None:
@@ -968,6 +1128,44 @@ async def send_premium_invoice(context: ContextTypes.DEFAULT_TYPE, *, chat_id: i
         currency="XTR",
         prices=[LabeledPrice(label=monetization.invoice_title, amount=monetization.stars_price)],
     )
+
+
+async def send_closed_dm_invoice(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    invoice_chat_id: int,
+    user_id: int,
+    target_chat_id: int,
+) -> None:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        await context.bot.send_message(chat_id=invoice_chat_id, text="Монетизация выключена на этом боте.")
+        return
+
+    payload = build_closed_dm_payload(user_id, target_chat_id)
+    await context.bot.send_invoice(
+        chat_id=invoice_chat_id,
+        title=monetization.closed_dm_invoice_title,
+        description=monetization.closed_dm_invoice_description,
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label=monetization.closed_dm_invoice_title,
+                amount=monetization.closed_dm_stars_price,
+            )
+        ],
+    )
+
+
+def user_can_edit_closed_dm(context: ContextTypes.DEFAULT_TYPE, group: ChatSchedule, user_id: int) -> bool:
+    monetization: MonetizationConfig = context.application.bot_data["monetization"]
+    if not monetization.enabled:
+        return True
+    if is_seed_admin(context, user_id):
+        return True
+    return bool(group.closed_dm_unlocked)
 
 
 def is_seed_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
@@ -1071,6 +1269,59 @@ def parse_user_id_arg(args: list[str] | tuple[str, ...]) -> int:
     return user_id
 
 
+async def closed_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if not chat or not message or not user or chat.type not in GROUP_CHAT_TYPES:
+        return
+    if user.is_bot:
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    schedule = store.get_schedule(chat.id)
+    if not schedule:
+        return
+    if schedule.close_mode != "readonly":
+        return
+    if is_chat_currently_open(context, schedule):
+        return
+
+    member = await context.bot.get_chat_member(chat.id, user.id)
+    if member.status in {"administrator", "creator"}:
+        return
+    if user.id in schedule.whitelist:
+        return
+
+    try:
+        await message.delete()
+    except TelegramError:
+        LOGGER.exception("Failed to delete message %s in closed chat %s", message.message_id, chat.id)
+        return
+
+    try:
+        await context.bot.send_message(chat_id=user.id, text=format_closed_chat_dm(schedule, chat.title))
+    except TelegramError as exc:
+        LOGGER.info("Could not DM user %s about closed chat %s: %s", user.id, chat.id, exc)
+
+
+def format_closed_chat_dm(schedule: ChatSchedule, chat_title: str | None = None) -> str:
+    title = (chat_title or schedule.title or str(schedule.chat_id)).strip()
+    body = (schedule.closed_dm_text or CLOSED_CHAT_DM).strip()
+    return (
+        f"{body}\n\n"
+        f"Чат: {title}\n"
+        f"id: {schedule.chat_id}"
+    )
+
+
+def is_chat_currently_open(context: ContextTypes.DEFAULT_TYPE, schedule: ChatSchedule) -> bool:
+    cached = context.application.bot_data["chat_states"].get(schedule.chat_id)
+    if cached is not None:
+        return bool(cached)
+    return schedule.is_open_at(datetime.now(timezone.utc))
+
+
 async def unmanaged_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await leave_if_unmanaged_and_untrusted(update, context)
 
@@ -1137,9 +1388,19 @@ async def apply_chat_state(
     *,
     reason: str,
 ) -> None:
+    # For readonly close mode keep send permissions enabled so the bot can see
+    # messages, delete them, and DM the sender. Soft "text" mode still uses
+    # restrictive Telegram permissions.
+    if is_open:
+        permissions = build_permissions(True, close_mode=group.close_mode)
+    elif group.close_mode == "text":
+        permissions = build_permissions(False, close_mode="text")
+    else:
+        permissions = build_permissions(True, close_mode=group.close_mode)
+
     await application.bot.set_chat_permissions(
         chat_id=group.chat_id,
-        permissions=build_permissions(is_open, close_mode=group.close_mode),
+        permissions=permissions,
         use_independent_chat_permissions=True,
     )
     await sync_whitelist_permissions(application, group)
@@ -1429,6 +1690,8 @@ def build_schedule_from_args(
         announce=existing.announce if existing else True,
         whitelist=existing.whitelist if existing else frozenset(),
         owner_user_id=owner_user_id if owner_user_id is not None else (existing.owner_user_id if existing else None),
+        closed_dm_text=existing.closed_dm_text if existing else None,
+        closed_dm_unlocked=existing.closed_dm_unlocked if existing else False,
     )
 
 

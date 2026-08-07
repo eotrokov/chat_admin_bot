@@ -14,6 +14,14 @@ def test_premium_payload_roundtrip() -> None:
     assert parse_premium_payload("premium:x:30:abc") is None
 
 
+def test_closed_dm_payload_roundtrip() -> None:
+    from telegram_admin_bot.monetization import build_closed_dm_payload, parse_closed_dm_payload
+
+    payload = build_closed_dm_payload(42, -100555)
+    assert parse_closed_dm_payload(payload) == (42, -100555)
+    assert parse_closed_dm_payload("closed_dm:bad") is None
+
+
 def test_extend_premium_until_extends_from_future() -> None:
     now = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
     current = now + timedelta(days=5)

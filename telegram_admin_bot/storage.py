@@ -30,9 +30,10 @@ class ScheduleStore:
                 """
                 INSERT INTO chat_schedules (
                     chat_id, title, timezone, open_at, close_at, days,
-                    windows, close_mode, paused, announce, whitelist, owner_user_id
+                    windows, close_mode, paused, announce, whitelist, owner_user_id,
+                    closed_dm_text, closed_dm_unlocked
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     title = excluded.title,
                     timezone = excluded.timezone,
@@ -44,7 +45,9 @@ class ScheduleStore:
                     paused = excluded.paused,
                     announce = excluded.announce,
                     whitelist = excluded.whitelist,
-                    owner_user_id = COALESCE(excluded.owner_user_id, chat_schedules.owner_user_id)
+                    owner_user_id = COALESCE(excluded.owner_user_id, chat_schedules.owner_user_id),
+                    closed_dm_text = excluded.closed_dm_text,
+                    closed_dm_unlocked = excluded.closed_dm_unlocked
                 """,
                 (
                     schedule.chat_id,
@@ -59,6 +62,8 @@ class ScheduleStore:
                     int(schedule.announce),
                     whitelist,
                     schedule.owner_user_id,
+                    schedule.closed_dm_text,
+                    int(schedule.closed_dm_unlocked),
                 ),
             )
 
@@ -72,7 +77,8 @@ class ScheduleStore:
             row = connection.execute(
                 """
                 SELECT chat_id, title, timezone, open_at, close_at, days,
-                       windows, close_mode, paused, announce, whitelist, owner_user_id
+                       windows, close_mode, paused, announce, whitelist, owner_user_id,
+                       closed_dm_text, closed_dm_unlocked
                 FROM chat_schedules
                 WHERE chat_id = ?
                 """,
@@ -88,7 +94,8 @@ class ScheduleStore:
             rows = connection.execute(
                 """
                 SELECT chat_id, title, timezone, open_at, close_at, days,
-                       windows, close_mode, paused, announce, whitelist, owner_user_id
+                       windows, close_mode, paused, announce, whitelist, owner_user_id,
+                       closed_dm_text, closed_dm_unlocked
                 FROM chat_schedules
                 ORDER BY title COLLATE NOCASE
                 """
@@ -286,6 +293,8 @@ class ScheduleStore:
             _ensure_column(connection, "chat_schedules", "announce", "INTEGER NOT NULL DEFAULT 1")
             _ensure_column(connection, "chat_schedules", "whitelist", "TEXT NOT NULL DEFAULT ''")
             _ensure_column(connection, "chat_schedules", "owner_user_id", "INTEGER")
+            _ensure_column(connection, "chat_schedules", "closed_dm_text", "TEXT")
+            _ensure_column(connection, "chat_schedules", "closed_dm_unlocked", "INTEGER NOT NULL DEFAULT 0")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path)
@@ -314,12 +323,15 @@ def _row_to_schedule(row: tuple) -> ChatSchedule:
         announce,
         whitelist_raw,
         owner_user_id,
+        closed_dm_text,
+        closed_dm_unlocked,
     ) = row
 
     windows = _parse_windows_value(windows_raw, open_at, close_at)
     whitelist = frozenset(
         int(part) for part in str(whitelist_raw or "").split(",") if part.strip()
     )
+    custom_text = str(closed_dm_text).strip() if closed_dm_text else None
     return ChatSchedule(
         chat_id=chat_id,
         title=title,
@@ -331,6 +343,8 @@ def _row_to_schedule(row: tuple) -> ChatSchedule:
         announce=bool(announce if announce is not None else 1),
         whitelist=whitelist,
         owner_user_id=int(owner_user_id) if owner_user_id is not None else None,
+        closed_dm_text=custom_text or None,
+        closed_dm_unlocked=bool(closed_dm_unlocked),
     )
 
 

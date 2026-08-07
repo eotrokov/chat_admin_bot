@@ -10,7 +10,9 @@ DEFAULT_STARS_PRICE = 150
 DEFAULT_PREMIUM_DAYS = 30
 DEFAULT_FREE_MAX_CHATS = 1
 DEFAULT_PREMIUM_MAX_CHATS = 20
+DEFAULT_CLOSED_DM_STARS_PRICE = 50
 SUBSCRIPTION_PAYLOAD_PREFIX = "premium:"
+CLOSED_DM_PAYLOAD_PREFIX = "closed_dm:"
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class MonetizationConfig:
     premium_days: int
     free_max_chats: int
     premium_max_chats: int
+    closed_dm_stars_price: int
     support_text: str
     terms_text: str
 
@@ -34,6 +37,17 @@ class MonetizationConfig:
             "несколько окон, режим text, whitelist."
         )
 
+    @property
+    def closed_dm_invoice_title(self) -> str:
+        return "Кастомное ЛС при закрытии"
+
+    @property
+    def closed_dm_invoice_description(self) -> str:
+        return (
+            "Разблокировка смены текста лички, которую бот шлёт участнику "
+            "за сообщение в закрытом чате."
+        )
+
 
 def load_monetization_config() -> MonetizationConfig:
     return MonetizationConfig(
@@ -42,14 +56,19 @@ def load_monetization_config() -> MonetizationConfig:
         premium_days=_env_int("PREMIUM_DAYS", DEFAULT_PREMIUM_DAYS, minimum=1),
         free_max_chats=_env_int("FREE_MAX_CHATS", DEFAULT_FREE_MAX_CHATS, minimum=0),
         premium_max_chats=_env_int("PREMIUM_MAX_CHATS", DEFAULT_PREMIUM_MAX_CHATS, minimum=1),
+        closed_dm_stars_price=_env_int(
+            "CLOSED_DM_STARS_PRICE",
+            DEFAULT_CLOSED_DM_STARS_PRICE,
+            minimum=1,
+        ),
         support_text=os.environ.get(
             "PAYMENT_SUPPORT_TEXT",
             "По вопросам оплаты напишите доверенному администратору бота или используйте /paysupport.",
         ),
         terms_text=os.environ.get(
             "PAYMENT_TERMS_TEXT",
-            "Оплачивая Premium звездами Telegram, вы получаете доступ к расширенным функциям бота "
-            "на указанный срок. Возврат возможен по решению владельца бота через /paysupport.",
+            "Оплачивая Premium или доп. функции звездами Telegram, вы получаете доступ к "
+            "расширенным возможностям бота. Возврат возможен по решению владельца через /paysupport.",
         ),
     )
 
@@ -72,6 +91,26 @@ def parse_premium_payload(payload: str) -> tuple[int, int] | None:
     if user_id <= 0 or days <= 0:
         return None
     return user_id, days
+
+
+def build_closed_dm_payload(user_id: int, chat_id: int) -> str:
+    return f"{CLOSED_DM_PAYLOAD_PREFIX}{user_id}:{chat_id}:{uuid4().hex}"
+
+
+def parse_closed_dm_payload(payload: str) -> tuple[int, int] | None:
+    if not payload.startswith(CLOSED_DM_PAYLOAD_PREFIX):
+        return None
+    parts = payload.split(":")
+    if len(parts) != 4:
+        return None
+    try:
+        user_id = int(parts[1])
+        chat_id = int(parts[2])
+    except ValueError:
+        return None
+    if user_id <= 0:
+        return None
+    return user_id, chat_id
 
 
 def extend_premium_until(current: datetime | None, *, days: int, now: datetime | None = None) -> datetime:
