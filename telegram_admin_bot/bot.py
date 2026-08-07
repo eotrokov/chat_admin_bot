@@ -6,12 +6,18 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from telegram import ChatPermissions, Update
+from telegram import (
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
@@ -19,7 +25,18 @@ from telegram.ext import (
     filters,
 )
 
-from telegram_admin_bot.config import ChatSchedule, ConfigError, load_admin_ids, parse_days, parse_time
+from telegram_admin_bot.config import (
+    CLOSE_MODE_LABELS,
+    ChatSchedule,
+    ConfigError,
+    TimeWindow,
+    load_admin_ids,
+    parse_bool_arg,
+    parse_close_mode,
+    parse_days,
+    parse_time,
+    parse_windows,
+)
 from telegram_admin_bot.storage import ScheduleStore
 
 
@@ -30,6 +47,7 @@ INACTIVE_BOT_STATUSES = {"left", "kicked"}
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_CHECK_INTERVAL_SECONDS = 60
 PRIVATE_STRANGER_REPLY = "Привет. Давай дружить!"
+CALLBACK_PREFIX = "menu:"
 
 
 def main() -> None:
@@ -53,11 +71,17 @@ def main() -> None:
     application.bot_data["chat_states"] = {}
 
     application.add_handler(ChatMemberHandler(bot_membership_changed, ChatMemberHandler.MY_CHAT_MEMBER))
-    # Non-admins in private chat get a friendly reply and never see command help.
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE, private_non_admin_gate), group=-1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
+    application.add_handler(CommandHandler("menu", menu_command))
     application.add_handler(CommandHandler("setup", setup_command))
+    application.add_handler(CommandHandler("windows", windows_command))
+    application.add_handler(CommandHandler("mode", mode_command))
+    application.add_handler(CommandHandler("announce", announce_command))
+    application.add_handler(CommandHandler("pause", pause_command))
+    application.add_handler(CommandHandler("resume", resume_command))
+    application.add_handler(CommandHandler("whitelist", whitelist_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("schedule", status_command))
     application.add_handler(CommandHandler("chats", chats_command))
@@ -69,6 +93,7 @@ def main() -> None:
     application.add_handler(CommandHandler("add_admin", add_admin_command))
     application.add_handler(CommandHandler("remove_admin", remove_admin_command))
     application.add_handler(CommandHandler("reload_admins", reload_admins_command))
+    application.add_handler(CallbackQueryHandler(menu_callback, pattern=f"^{CALLBACK_PREFIX}"))
     application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unmanaged_group_command))
     application.add_error_handler(error_handler)
 
@@ -110,23 +135,49 @@ async def private_non_admin_gate(update: Update, context: ContextTypes.DEFAULT_T
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
+    chat = update.effective_chat
     if not message:
         return
     if await leave_if_unmanaged_and_untrusted(update, context):
         return
 
-    await message.reply_text(
+    help_text = (
         "Я бот-администратор для групповых чатов.\n\n"
-        "Настройка выполняется командами бота:\n"
-        "/setup 08:00 23:00 Europe/Moscow mon,tue,wed,thu,fri - сохранить расписание текущего чата\n"
-        "/status - показать расписание\n"
-        "/open - открыть текущий чат вручную\n"
-        "/close - закрыть текущий чат вручную\n"
-        "/leave - удалить чат из управления и выйти\n\n"
-        "В личке доверенным администраторам доступны:\n"
-        "/chats, /remove <chat_id>, /admins, /add_admin <user_id>, "
-        "/remove_admin <user_id>, /reload_admins."
+        "В группе:\n"
+        "/setup 08:00 23:00 Europe/Moscow mon,tue,wed,thu,fri - расписание\n"
+        "/windows 08:00-13:00 18:00-22:00 - несколько окон\n"
+        "/mode readonly|text - режим закрытия\n"
+        "/announce on|off - сообщения при открытии/закрытии\n"
+        "/pause /resume - пауза авторасписания\n"
+        "/whitelist add|remove|list <user_id> - кто может писать ночью\n"
+        "/status /open /close /leave\n\n"
+        "В личке:\n"
+        "/menu - кнопки управления чатами\n"
+        "/chats /status /open /close /remove\n"
+        "/admins /add_admin /remove_admin /reload_admins"
     )
+
+    if chat and chat.type == "private" and await is_trusted_admin(update, context):
+        await message.reply_text(help_text, reply_markup=build_chats_keyboard(context))
+        return
+
+    await message.reply_text(help_text)
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not await is_trusted_admin(update, context):
+        await message.reply_text("Команда доступна только доверенным администраторам.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    if not store.list_schedules():
+        await message.reply_text("Пока нет настроенных чатов.")
+        return
+
+    await message.reply_text("Выберите чат:", reply_markup=build_chats_keyboard(context))
 
 
 async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -154,16 +205,211 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("Сначала назначьте меня администратором с правом ограничивать участников.")
         return
 
+    store: ScheduleStore = context.application.bot_data["store"]
+    existing = store.get_schedule(chat.id)
     try:
-        schedule = build_schedule_from_args(chat.id, chat.title or str(chat.id), context.args)
+        schedule = build_schedule_from_args(
+            chat.id,
+            chat.title or str(chat.id),
+            context.args,
+            existing=existing,
+        )
     except ConfigError as exc:
         await message.reply_text(f"Не удалось сохранить расписание: {exc}")
         return
 
-    store: ScheduleStore = context.application.bot_data["store"]
     store.upsert_schedule(schedule)
     context.application.bot_data["chat_states"].pop(chat.id, None)
     await message.reply_text("Расписание сохранено.\n\n" + format_group_status(schedule, datetime.now(timezone.utc)))
+
+
+async def windows_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not context.args:
+        await message.reply_text(
+            "Формат: /windows 08:00-13:00 18:00-22:00\n"
+            "Или: /windows 08:00 13:00 18:00 22:00"
+        )
+        return
+
+    try:
+        windows = parse_windows(context.args)
+    except ConfigError as exc:
+        await message.reply_text(f"Не удалось обновить окна: {exc}")
+        return
+
+    updated = group.with_updates(windows=windows)
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.upsert_schedule(updated)
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text("Окна обновлены.\n\n" + format_group_status(updated, datetime.now(timezone.utc)))
+
+
+async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not context.args:
+        await message.reply_text(
+            "Формат: /mode readonly|text\n"
+            "readonly - полный запрет\n"
+            "text - только текст без медиа и ссылок"
+        )
+        return
+
+    try:
+        close_mode = parse_close_mode(context.args[0])
+    except ConfigError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    updated = group.with_updates(close_mode=close_mode)
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.upsert_schedule(updated)
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text(
+        f"Режим закрытия: {CLOSE_MODE_LABELS[close_mode]}.\n\n"
+        + format_group_status(updated, datetime.now(timezone.utc))
+    )
+
+
+async def announce_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+    if not context.args:
+        await message.reply_text("Формат: /announce on|off")
+        return
+
+    try:
+        announce = parse_bool_arg(context.args[0])
+    except ConfigError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    updated = group.with_updates(announce=announce)
+    store: ScheduleStore = context.application.bot_data["store"]
+    store.upsert_schedule(updated)
+    state = "включены" if announce else "выключены"
+    await message.reply_text(f"Объявления при открытии/закрытии {state}.")
+
+
+async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await set_paused_command(update, context, paused=True)
+
+
+async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await set_paused_command(update, context, paused=False)
+
+
+async def set_paused_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    paused: bool,
+) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if await leave_if_unmanaged_and_untrusted(update, context):
+        return
+    if not await is_authorized_command_user(update, context):
+        await message.reply_text("Эта команда доступна только доверенным администраторам.")
+        return
+
+    try:
+        chat_id = resolve_target_chat_id(update, context.args)
+    except ValueError:
+        await message.reply_text("chat_id должен быть целым числом.")
+        return
+    if chat_id is None:
+        await message.reply_text("Укажите chat_id или вызовите команду внутри группового чата.")
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    group = store.get_schedule(chat_id)
+    if not group:
+        await message.reply_text(f"Чат {chat_id} не настроен.")
+        return
+
+    updated = group.with_updates(paused=paused)
+    store.upsert_schedule(updated)
+    if paused:
+        await message.reply_text(
+            f"Авторасписание для '{updated.title}' поставлено на паузу. "
+            "Ручные /open и /close продолжают работать."
+        )
+        return
+
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text(f"Авторасписание для '{updated.title}' снова активно.")
+
+
+async def whitelist_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    group = await require_managed_group_for_settings(update, context)
+    if group is None:
+        return
+
+    if not context.args:
+        await message.reply_text(format_whitelist(group))
+        return
+
+    action = context.args[0].lower()
+    store: ScheduleStore = context.application.bot_data["store"]
+
+    if action in {"list", "show"}:
+        await message.reply_text(format_whitelist(group))
+        return
+
+    if action not in {"add", "remove", "del", "delete"}:
+        await message.reply_text("Формат: /whitelist add|remove|list <user_id>")
+        return
+
+    if len(context.args) != 2:
+        await message.reply_text("Формат: /whitelist add|remove <user_id>")
+        return
+
+    try:
+        user_id = int(context.args[1])
+    except ValueError:
+        await message.reply_text("user_id должен быть целым числом.")
+        return
+    if user_id <= 0:
+        await message.reply_text("user_id должен быть положительным числом.")
+        return
+
+    whitelist = set(group.whitelist)
+    if action == "add":
+        whitelist.add(user_id)
+        updated = group.with_updates(whitelist=frozenset(whitelist))
+        store.upsert_schedule(updated)
+        context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+        await message.reply_text(f"Пользователь {user_id} добавлен в whitelist.")
+        return
+
+    if user_id not in whitelist:
+        await message.reply_text(f"Пользователя {user_id} нет в whitelist.")
+        return
+
+    whitelist.remove(user_id)
+    updated = group.with_updates(whitelist=frozenset(whitelist))
+    store.upsert_schedule(updated)
+    context.application.bot_data["chat_states"].pop(updated.chat_id, None)
+    await message.reply_text(f"Пользователь {user_id} удален из whitelist.")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -213,7 +459,8 @@ async def chats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("Пока нет настроенных чатов.")
         return
 
-    await message.reply_text("\n".join(f"{item.title}: {item.chat_id}" for item in schedules))
+    lines = "\n".join(f"{item.title}: {item.chat_id}" for item in schedules)
+    await message.reply_text(lines, reply_markup=build_chats_keyboard(context))
 
 
 async def open_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -259,6 +506,7 @@ async def manual_state_command(
         await apply_chat_state(context.application, group, is_open, reason="manual command")
     except TelegramError as exc:
         LOGGER.exception("Failed to update chat permissions for %s", group.chat_id)
+        await notify_admins_about_error(context.application, group, exc)
         await message.reply_text(f"Не удалось изменить права чата: {exc.message}")
         return
 
@@ -396,6 +644,86 @@ async def reload_admins_command(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
 
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    if not await is_trusted_admin(update, context):
+        await query.edit_message_text(PRIVATE_STRANGER_REPLY)
+        return
+
+    payload = query.data[len(CALLBACK_PREFIX) :]
+    parts = payload.split(":")
+    action = parts[0]
+    store: ScheduleStore = context.application.bot_data["store"]
+
+    if action == "home":
+        await query.edit_message_text("Выберите чат:", reply_markup=build_chats_keyboard(context))
+        return
+
+    if action == "chat" and len(parts) == 2:
+        chat_id = int(parts[1])
+        group = store.get_schedule(chat_id)
+        if not group:
+            await query.edit_message_text("Чат больше не настроен.", reply_markup=build_chats_keyboard(context))
+            return
+        await query.edit_message_text(
+            format_group_status(group, datetime.now(timezone.utc)),
+            reply_markup=build_chat_actions_keyboard(chat_id, group.paused),
+        )
+        return
+
+    if action in {"open", "close", "pause", "resume", "status"} and len(parts) == 2:
+        chat_id = int(parts[1])
+        group = store.get_schedule(chat_id)
+        if not group:
+            await query.edit_message_text("Чат больше не настроен.", reply_markup=build_chats_keyboard(context))
+            return
+
+        if action == "status":
+            await query.edit_message_text(
+                format_group_status(group, datetime.now(timezone.utc)),
+                reply_markup=build_chat_actions_keyboard(chat_id, group.paused),
+            )
+            return
+
+        if action in {"pause", "resume"}:
+            updated = group.with_updates(paused=(action == "pause"))
+            store.upsert_schedule(updated)
+            if action == "resume":
+                context.application.bot_data["chat_states"].pop(chat_id, None)
+            text = (
+                f"Авторасписание для '{updated.title}' на паузе."
+                if updated.paused
+                else f"Авторасписание для '{updated.title}' снова активно."
+            )
+            await query.edit_message_text(
+                text + "\n\n" + format_group_status(updated, datetime.now(timezone.utc)),
+                reply_markup=build_chat_actions_keyboard(chat_id, updated.paused),
+            )
+            return
+
+        is_open = action == "open"
+        try:
+            await apply_chat_state(context.application, group, is_open, reason="menu")
+        except TelegramError as exc:
+            await notify_admins_about_error(context.application, group, exc)
+            await query.edit_message_text(
+                f"Не удалось изменить права: {exc.message}",
+                reply_markup=build_chat_actions_keyboard(chat_id, group.paused),
+            )
+            return
+
+        state = "открыт" if is_open else "закрыт"
+        fresh = store.get_schedule(chat_id) or group
+        await query.edit_message_text(
+            f"Чат '{fresh.title}' {state}.\n\n" + format_group_status(fresh, datetime.now(timezone.utc)),
+            reply_markup=build_chat_actions_keyboard(chat_id, fresh.paused),
+        )
+
+
 def refresh_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> frozenset[int]:
     store: ScheduleStore = context.application.bot_data["store"]
     admin_ids = store.list_admins()
@@ -460,14 +788,18 @@ async def enforce_schedules(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = datetime.now(timezone.utc)
 
     for group in store.list_schedules():
+        if group.paused:
+            continue
+
         desired_state = group.is_open_at(now)
         if context.application.bot_data["chat_states"].get(group.chat_id) == desired_state:
             continue
 
         try:
             await apply_chat_state(context.application, group, desired_state, reason="schedule")
-        except TelegramError:
+        except TelegramError as exc:
             LOGGER.exception("Failed to enforce schedule for chat %s", group.chat_id)
+            await notify_admins_about_error(context.application, group, exc)
 
 
 async def apply_chat_state(
@@ -479,31 +811,123 @@ async def apply_chat_state(
 ) -> None:
     await application.bot.set_chat_permissions(
         chat_id=group.chat_id,
-        permissions=build_permissions(is_open),
+        permissions=build_permissions(is_open, close_mode=group.close_mode),
         use_independent_chat_permissions=True,
     )
+    await sync_whitelist_permissions(application, group)
     application.bot_data["chat_states"][group.chat_id] = is_open
     LOGGER.info(
         "Chat %s (%s) permissions changed to %s by %s",
         group.chat_id,
         group.title,
-        "open" if is_open else "closed",
+        "open" if is_open else f"closed/{group.close_mode}",
         reason,
     )
+    if group.announce:
+        await send_state_announcement(application, group, is_open=is_open)
 
 
-def build_permissions(is_open: bool) -> ChatPermissions:
+async def sync_whitelist_permissions(
+    application: Application,
+    group: ChatSchedule,
+) -> None:
+    if not group.whitelist:
+        return
+
+    # Whitelist users get explicit send rights so they can write while the chat
+    # is closed. Passing all-true permissions also lifts prior restrictions.
+    permissions = build_permissions(True, close_mode=group.close_mode)
+    for user_id in group.whitelist:
+        try:
+            await application.bot.restrict_chat_member(
+                chat_id=group.chat_id,
+                user_id=user_id,
+                permissions=permissions,
+            )
+        except TelegramError:
+            LOGGER.exception(
+                "Failed to sync whitelist user %s in chat %s",
+                user_id,
+                group.chat_id,
+            )
+
+
+async def send_state_announcement(
+    application: Application,
+    group: ChatSchedule,
+    *,
+    is_open: bool,
+) -> None:
+    if is_open:
+        text = f"Чат открыт по расписанию ({group.timezone.key})."
+    else:
+        text = (
+            f"Чат закрыт ({CLOSE_MODE_LABELS[group.close_mode]}). "
+            f"Часовой пояс: {group.timezone.key}."
+        )
+    try:
+        await application.bot.send_message(chat_id=group.chat_id, text=text)
+    except TelegramError:
+        LOGGER.exception("Failed to announce state change in chat %s", group.chat_id)
+
+
+async def notify_admins_about_error(
+    application: Application,
+    group: ChatSchedule,
+    error: TelegramError,
+) -> None:
+    admin_ids: frozenset[int] = application.bot_data["admin_ids"]
+    text = (
+        f"Не удалось изменить права чата '{group.title}' ({group.chat_id}): "
+        f"{error.message}"
+    )
+    for admin_id in admin_ids:
+        try:
+            await application.bot.send_message(chat_id=admin_id, text=text)
+        except TelegramError:
+            LOGGER.exception("Failed to notify admin %s about permission error", admin_id)
+
+
+def build_permissions(is_open: bool, *, close_mode: str = "readonly") -> ChatPermissions:
+    if is_open:
+        return ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=True,
+            can_send_documents=True,
+            can_send_photos=True,
+            can_send_videos=True,
+            can_send_video_notes=True,
+            can_send_voice_notes=True,
+            can_send_polls=True,
+            can_send_other_messages=True,
+            can_add_web_page_previews=True,
+        )
+
+    if close_mode == "text":
+        return ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=False,
+            can_send_documents=False,
+            can_send_photos=False,
+            can_send_videos=False,
+            can_send_video_notes=False,
+            can_send_voice_notes=False,
+            can_send_polls=False,
+            can_send_other_messages=False,
+            can_add_web_page_previews=False,
+        )
+
     return ChatPermissions(
-        can_send_messages=is_open,
-        can_send_audios=is_open,
-        can_send_documents=is_open,
-        can_send_photos=is_open,
-        can_send_videos=is_open,
-        can_send_video_notes=is_open,
-        can_send_voice_notes=is_open,
-        can_send_polls=is_open,
-        can_send_other_messages=is_open,
-        can_add_web_page_previews=is_open,
+        can_send_messages=False,
+        can_send_audios=False,
+        can_send_documents=False,
+        can_send_photos=False,
+        can_send_videos=False,
+        can_send_video_notes=False,
+        can_send_voice_notes=False,
+        can_send_polls=False,
+        can_send_other_messages=False,
+        can_add_web_page_previews=False,
     )
 
 
@@ -517,6 +941,60 @@ def schedule_enforcement(application: Application) -> None:
         first=1,
         name="enforce_schedules",
     )
+
+
+def build_chats_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    store: ScheduleStore = context.application.bot_data["store"]
+    rows = [
+        [InlineKeyboardButton(text=f"{item.title}", callback_data=f"{CALLBACK_PREFIX}chat:{item.chat_id}")]
+        for item in store.list_schedules()
+    ]
+    return InlineKeyboardMarkup(rows or [[InlineKeyboardButton(text="Нет чатов", callback_data=f"{CALLBACK_PREFIX}home")]])
+
+
+def build_chat_actions_keyboard(chat_id: int, paused: bool) -> InlineKeyboardMarkup:
+    pause_label = "Resume" if paused else "Pause"
+    pause_action = "resume" if paused else "pause"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Open", callback_data=f"{CALLBACK_PREFIX}open:{chat_id}"),
+                InlineKeyboardButton("Close", callback_data=f"{CALLBACK_PREFIX}close:{chat_id}"),
+            ],
+            [
+                InlineKeyboardButton("Status", callback_data=f"{CALLBACK_PREFIX}status:{chat_id}"),
+                InlineKeyboardButton(pause_label, callback_data=f"{CALLBACK_PREFIX}{pause_action}:{chat_id}"),
+            ],
+            [InlineKeyboardButton("Все чаты", callback_data=f"{CALLBACK_PREFIX}home")],
+        ]
+    )
+
+
+async def require_managed_group_for_settings(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> ChatSchedule | None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat:
+        return None
+    if chat.type not in GROUP_CHAT_TYPES:
+        await message.reply_text("Эту команду нужно вызвать внутри группового чата.")
+        return None
+    if not await is_trusted_group_admin(update, context):
+        store: ScheduleStore = context.application.bot_data["store"]
+        if store.get_schedule(chat.id):
+            await message.reply_text("Только доверенный администратор может настраивать чат.")
+        else:
+            await reject_untrusted_group(update, context, "Только доверенный администратор может настраивать чат.")
+        return None
+
+    store = context.application.bot_data["store"]
+    group = store.get_schedule(chat.id)
+    if not group:
+        await message.reply_text("Сначала выполните /setup для этого чата.")
+        return None
+    return group
 
 
 async def is_authorized_command_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -594,7 +1072,13 @@ async def safe_send_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, te
         LOGGER.exception("Failed to send message to chat %s", chat_id)
 
 
-def build_schedule_from_args(chat_id: int, title: str, args: list[str] | tuple[str, ...]) -> ChatSchedule:
+def build_schedule_from_args(
+    chat_id: int,
+    title: str,
+    args: list[str] | tuple[str, ...],
+    *,
+    existing: ChatSchedule | None = None,
+) -> ChatSchedule:
     try:
         open_at = parse_time(args[0])
         close_at = parse_time(args[1])
@@ -609,9 +1093,12 @@ def build_schedule_from_args(chat_id: int, title: str, args: list[str] | tuple[s
         chat_id=chat_id,
         title=title,
         timezone=timezone,
-        open_at=open_at,
-        close_at=close_at,
+        windows=(TimeWindow(open_at=open_at, close_at=close_at),),
         days=days,
+        close_mode=existing.close_mode if existing else "readonly",
+        paused=existing.paused if existing else False,
+        announce=existing.announce if existing else True,
+        whitelist=existing.whitelist if existing else frozenset(),
     )
 
 
@@ -632,14 +1119,29 @@ def resolve_target_chat_id(update: Update, args: list[str] | tuple[str, ...]) ->
     return None
 
 
+def format_whitelist(group: ChatSchedule) -> str:
+    if not group.whitelist:
+        return "Whitelist пуст. Формат: /whitelist add <user_id>"
+    users = ", ".join(str(user_id) for user_id in sorted(group.whitelist))
+    return f"Whitelist ({len(group.whitelist)}): {users}"
+
+
 def format_group_status(group: ChatSchedule, now: datetime) -> str:
-    state = "открыт" if group.is_open_at(now) else "закрыт"
+    schedule_state = "открыт" if group.is_open_at(now) else "закрыт"
     days = ", ".join(WEEKDAY_NAMES[day] for day in sorted(group.days))
+    windows = ", ".join(window.format() for window in group.windows)
+    paused = "да" if group.paused else "нет"
+    announce = "да" if group.announce else "нет"
+    whitelist = ", ".join(str(user_id) for user_id in sorted(group.whitelist)) or "—"
     return (
         f"{group.title} ({group.chat_id})\n"
-        f"Сейчас по расписанию: {state}\n"
-        f"Время: {group.open_at:%H:%M}-{group.close_at:%H:%M} {group.timezone.key}\n"
-        f"Дни недели: {days}"
+        f"Сейчас по расписанию: {schedule_state}\n"
+        f"Пауза авторежима: {paused}\n"
+        f"Окна: {windows} {group.timezone.key}\n"
+        f"Дни недели: {days}\n"
+        f"Режим закрытия: {CLOSE_MODE_LABELS[group.close_mode]}\n"
+        f"Объявления: {announce}\n"
+        f"Whitelist: {whitelist}"
     )
 
 

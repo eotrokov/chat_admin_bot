@@ -1,33 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import time
+import json
 from pathlib import Path
 import sqlite3
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
-from telegram_admin_bot.config import ChatSchedule, parse_time
-
-
-@dataclass(frozen=True)
-class StoredSchedule:
-    chat_id: int
-    title: str
-    timezone: str
-    open_at: str
-    close_at: str
-    days: str
-
-    def to_chat_schedule(self) -> ChatSchedule:
-        return ChatSchedule(
-            chat_id=self.chat_id,
-            title=self.title,
-            timezone=ZoneInfo(self.timezone),
-            open_at=parse_time(self.open_at),
-            close_at=parse_time(self.close_at),
-            days=frozenset(int(day) for day in self.days.split(",")),
-        )
+from telegram_admin_bot.config import (
+    DEFAULT_CLOSE_MODE,
+    ChatSchedule,
+    TimeWindow,
+    parse_time,
+)
 
 
 class ScheduleStore:
@@ -38,17 +23,27 @@ class ScheduleStore:
 
     def upsert_schedule(self, schedule: ChatSchedule) -> None:
         days = ",".join(str(day) for day in sorted(schedule.days))
+        whitelist = ",".join(str(user_id) for user_id in sorted(schedule.whitelist))
+        windows = _serialize_windows(schedule.windows)
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO chat_schedules (chat_id, title, timezone, open_at, close_at, days)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO chat_schedules (
+                    chat_id, title, timezone, open_at, close_at, days,
+                    windows, close_mode, paused, announce, whitelist
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     title = excluded.title,
                     timezone = excluded.timezone,
                     open_at = excluded.open_at,
                     close_at = excluded.close_at,
-                    days = excluded.days
+                    days = excluded.days,
+                    windows = excluded.windows,
+                    close_mode = excluded.close_mode,
+                    paused = excluded.paused,
+                    announce = excluded.announce,
+                    whitelist = excluded.whitelist
                 """,
                 (
                     schedule.chat_id,
@@ -57,6 +52,11 @@ class ScheduleStore:
                     _format_time(schedule.open_at),
                     _format_time(schedule.close_at),
                     days,
+                    windows,
+                    schedule.close_mode,
+                    int(schedule.paused),
+                    int(schedule.announce),
+                    whitelist,
                 ),
             )
 
@@ -69,7 +69,8 @@ class ScheduleStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT chat_id, title, timezone, open_at, close_at, days
+                SELECT chat_id, title, timezone, open_at, close_at, days,
+                       windows, close_mode, paused, announce, whitelist
                 FROM chat_schedules
                 WHERE chat_id = ?
                 """,
@@ -84,7 +85,8 @@ class ScheduleStore:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT chat_id, title, timezone, open_at, close_at, days
+                SELECT chat_id, title, timezone, open_at, close_at, days,
+                       windows, close_mode, paused, announce, whitelist
                 FROM chat_schedules
                 ORDER BY title COLLATE NOCASE
                 """
@@ -158,13 +160,72 @@ class ScheduleStore:
                 )
                 """
             )
+            _ensure_column(connection, "chat_schedules", "windows", "TEXT")
+            _ensure_column(connection, "chat_schedules", "close_mode", f"TEXT NOT NULL DEFAULT '{DEFAULT_CLOSE_MODE}'")
+            _ensure_column(connection, "chat_schedules", "paused", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column(connection, "chat_schedules", "announce", "INTEGER NOT NULL DEFAULT 1")
+            _ensure_column(connection, "chat_schedules", "whitelist", "TEXT NOT NULL DEFAULT ''")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path)
 
 
-def _row_to_schedule(row: tuple[int, str, str, str, str, str]) -> ChatSchedule:
-    return StoredSchedule(*row).to_chat_schedule()
+def _ensure_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {
+        row[1]
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in existing:
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _row_to_schedule(row: tuple) -> ChatSchedule:
+    (
+        chat_id,
+        title,
+        timezone_name,
+        open_at,
+        close_at,
+        days,
+        windows_raw,
+        close_mode,
+        paused,
+        announce,
+        whitelist_raw,
+    ) = row
+
+    windows = _parse_windows_value(windows_raw, open_at, close_at)
+    whitelist = frozenset(
+        int(part) for part in str(whitelist_raw or "").split(",") if part.strip()
+    )
+    return ChatSchedule(
+        chat_id=chat_id,
+        title=title,
+        timezone=ZoneInfo(timezone_name),
+        windows=windows,
+        days=frozenset(int(day) for day in str(days).split(",") if day != ""),
+        close_mode=close_mode or DEFAULT_CLOSE_MODE,
+        paused=bool(paused),
+        announce=bool(announce if announce is not None else 1),
+        whitelist=whitelist,
+    )
+
+
+def _parse_windows_value(windows_raw: str | None, open_at: str, close_at: str) -> tuple[TimeWindow, ...]:
+    if windows_raw:
+        payload = json.loads(windows_raw)
+        return tuple(
+            TimeWindow(open_at=parse_time(item["open"]), close_at=parse_time(item["close"]))
+            for item in payload
+        )
+    return (TimeWindow(open_at=parse_time(open_at), close_at=parse_time(close_at)),)
+
+
+def _serialize_windows(windows: tuple[TimeWindow, ...]) -> str:
+    return json.dumps(
+        [{"open": _format_time(window.open_at), "close": _format_time(window.close_at)} for window in windows],
+        ensure_ascii=True,
+    )
 
 
 def _format_time(value: time) -> str:
