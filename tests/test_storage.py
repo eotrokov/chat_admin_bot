@@ -172,3 +172,23 @@ def test_build_permissions_modes() -> None:
     assert text_only.can_send_messages is True
     assert text_only.can_send_photos is False
     assert text_only.can_add_web_page_previews is False
+
+
+def test_format_closed_chat_dm_includes_chat() -> None:
+    from datetime import time
+    from zoneinfo import ZoneInfo
+
+    from telegram_admin_bot.bot import CLOSED_CHAT_DM, format_closed_chat_dm
+    from telegram_admin_bot.config import ChatSchedule, TimeWindow
+
+    schedule = ChatSchedule(
+        chat_id=-100123,
+        title="Ночной чат",
+        timezone=ZoneInfo("UTC"),
+        windows=(TimeWindow(open_at=time(8, 0), close_at=time(23, 0)),),
+        days=frozenset(range(7)),
+    )
+    text = format_closed_chat_dm(schedule)
+    assert CLOSED_CHAT_DM in text
+    assert "Ночной чат" in text
+    assert "-100123" in text
