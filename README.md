@@ -84,12 +84,22 @@ set +a
 python3 -m telegram_admin_bot
 ```
 
-Через Docker:
+Через Docker Compose:
+
+```bash
+cp .env.example .env
+cp config/admins.example.json config/admins.json
+# заполните TELEGRAM_BOT_TOKEN и admin_user_ids
+docker compose up -d --build
+docker compose logs -f bot
+```
+
+Через `docker run`:
 
 ```bash
 docker build -t telegram-admin-bot .
 docker run --env-file .env \
-  -v "$(pwd)/config:/app/config:ro" \
+  -v "$(pwd)/config/admins.json:/app/config/admins.json:ro" \
   -v "$(pwd)/data:/app/data" \
   telegram-admin-bot
 ```
@@ -194,6 +204,84 @@ docker run --env-file .env \
 - `data/bot.sqlite3` - база с расписаниями чатов и актуальным списком доверенных администраторов.
 
 Чтобы полностью сбросить настройки чатов и динамически добавленных администраторов, остановите бота и удалите SQLite-файл из `BOT_DB`. После следующего запуска seed-админы снова подтянутся из `config/admins.json`.
+
+## Деплой на VPS
+
+Бот работает через long polling: публичный домен и HTTPS не нужны. Достаточно Linux-сервера с Docker.
+
+### 1. Подготовьте сервер
+
+На Ubuntu/Debian:
+
+```bash
+sudo bash deploy/setup-server.sh /opt/telegram-admin-bot
+```
+
+Скрипт ставит Docker и создаёт каталог приложения.
+
+### 2. Один раз положите секреты на сервер
+
+Сначала синхронизируйте код (скрипт остановится, пока нет секретов):
+
+```bash
+export DEPLOY_HOST=203.0.113.10
+export DEPLOY_USER=ubuntu
+./deploy/deploy.sh
+```
+
+Затем на сервере:
+
+```bash
+cd /opt/telegram-admin-bot
+cp deploy/env.production.example .env
+cp config/admins.example.json config/admins.json
+nano .env                 # TELEGRAM_BOT_TOKEN
+nano config/admins.json   # ваши Telegram user ID
+```
+
+`.env` и `config/admins.json` скриптом деплоя не перезаписываются.
+
+### 3. Задеплойте с локальной машины
+
+```bash
+export DEPLOY_HOST=203.0.113.10
+export DEPLOY_USER=ubuntu
+# optional: export DEPLOY_SSH_KEY=~/.ssh/id_ed25519
+# optional: export DEPLOY_PATH=/opt/telegram-admin-bot
+./deploy/deploy.sh
+```
+
+Скрипт синхронизирует код по SSH, собирает образ и перезапускает контейнер через `docker compose`.
+
+Проверка:
+
+```bash
+ssh "$DEPLOY_USER@$DEPLOY_HOST" 'cd /opt/telegram-admin-bot && docker compose ps && docker compose logs --tail=50 bot'
+```
+
+### 4. Автодеплой из GitHub Actions
+
+В репозитории уже есть workflow `.github/workflows/deploy.yml`.
+
+1. Один раз выполните шаги 1–2 на сервере (Docker + `.env` + `admins.json`).
+2. В GitHub → Settings → Secrets and variables:
+   - Secret `DEPLOY_SSH_KEY` — приватный SSH-ключ для сервера.
+   - Variables: `DEPLOY_HOST`, `DEPLOY_USER`.
+   - Опционально: `DEPLOY_PATH`, `DEPLOY_SSH_PORT`.
+3. После этого каждый push в `main` (и ручной `workflow_dispatch`) выкатывает бота.
+
+Если переменная `DEPLOY_HOST` не задана, job деплоя пропускается.
+
+### Обновление админов без редеплоя
+
+В личке с ботом:
+
+```text
+/add_admin 123456789
+/admins
+```
+
+Либо измените `config/admins.json` на сервере и выполните `/reload_admins` (подтянет ID из файла, не удаляя уже добавленных через бота).
 
 ## Разработка
 
