@@ -76,37 +76,40 @@ EOF
 fi
 
 echo "==> Ensuring monetization env vars on remote .env"
-ssh_cmd "python3 - <<'PY'
+REMOTE_ENV_PATH="$DEPLOY_PATH/.env"
+ssh_cmd "python3 - $(printf %q "$REMOTE_ENV_PATH")" <<'PY'
 from pathlib import Path
-path = Path($(printf %q "$DEPLOY_PATH")) / '.env'
-text = path.read_text(encoding='utf-8') if path.exists() else ''
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8") if path.exists() else ""
 lines = text.splitlines()
 wanted = {
-    'MONETIZATION_ENABLED': 'true',
-    'PREMIUM_STARS_PRICE': '150',
-    'PREMIUM_DAYS': '30',
-    'FREE_MAX_CHATS': '1',
-    'PREMIUM_MAX_CHATS': '20',
+    "MONETIZATION_ENABLED": "true",
+    "PREMIUM_STARS_PRICE": "150",
+    "PREMIUM_DAYS": "30",
+    "FREE_MAX_CHATS": "1",
+    "PREMIUM_MAX_CHATS": "20",
 }
 keys = set()
 out = []
 for line in lines:
-    if not line or line.lstrip().startswith('#') or '=' not in line:
+    if not line or line.lstrip().startswith("#") or "=" not in line:
         out.append(line)
         continue
-    key, _, value = line.partition('=')
+    key, _, _value = line.partition("=")
     key = key.strip()
     if key in wanted:
-        out.append(f'{key}={wanted[key]}')
+        out.append(f"{key}={wanted[key]}")
         keys.add(key)
     else:
         out.append(line)
 for key, value in wanted.items():
     if key not in keys:
-        out.append(f'{key}={value}')
-path.write_text('\\n'.join(out).rstrip() + '\\n', encoding='utf-8')
-print('updated', path)
-PY"
+        out.append(f"{key}={value}")
+path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+print("updated", path)
+PY
 
 echo "==> Building and restarting container (branch hint: $DEPLOY_BRANCH)"
 ssh_cmd "cd $(printf %q "$DEPLOY_PATH") && docker compose up -d --build --remove-orphans && docker compose ps"
