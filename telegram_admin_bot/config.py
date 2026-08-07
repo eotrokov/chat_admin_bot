@@ -77,6 +77,8 @@ class ChatSchedule:
     announce: bool = True
     whitelist: frozenset[int] = frozenset()
     owner_user_id: int | None = None
+    closed_dm_text: str | None = None
+    closed_dm_unlocked: bool = False
 
     def __post_init__(self) -> None:
         if not self.windows:
@@ -110,6 +112,8 @@ class ChatSchedule:
             "announce": self.announce,
             "whitelist": self.whitelist,
             "owner_user_id": self.owner_user_id,
+            "closed_dm_text": self.closed_dm_text,
+            "closed_dm_unlocked": self.closed_dm_unlocked,
         }
         data.update(changes)
         return ChatSchedule(**data)  # type: ignore[arg-type]

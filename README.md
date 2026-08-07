@@ -66,6 +66,7 @@ LOG_LEVEL=INFO
 | `PREMIUM_DAYS` | На сколько дней выдается Premium за оплату. |
 | `FREE_MAX_CHATS` | Лимит чатов на Free. |
 | `PREMIUM_MAX_CHATS` | Лимит чатов на Premium. |
+| `CLOSED_DM_STARS_PRICE` | Цена разблокировки кастомного текста лички при закрытии чата (по умолчанию 50). |
 | `PAYMENT_SUPPORT_TEXT` | Текст ответа на `/paysupport`. |
 | `PAYMENT_TERMS_TEXT` | Текст ответа на `/terms`. |
 
@@ -141,6 +142,8 @@ docker run --env-file .env \
 | `/pause` | Поставить авторасписание на паузу. |
 | `/resume` | Снять паузу авторасписания. |
 | `/whitelist add\|remove\|list <user_id>` | Кто может писать, пока чат закрыт. |
+| `/closed_dm` | Показать текст лички при закрытии и кнопку разблокировки (50 ⭐). |
+| `/set_closed_dm <текст>` | Сменить текст лички (после разблокировки). `/set_closed_dm reset` — сброс. |
 | `/status` | Показать расписание текущего чата. |
 | `/schedule` | То же самое, что `/status`. |
 | `/open` | Открыть текущий чат вручную. |
