@@ -58,6 +58,7 @@ DEFAULT_CHECK_INTERVAL_SECONDS = 60
 PRIVATE_STRANGER_REPLY = "Привет. Давай дружить!"
 CALLBACK_PREFIX = "menu:"
 PAY_CALLBACK_PREMIUM = "pay:premium"
+CLOSED_CHAT_DM = "привет, ты че охуел? ты время видел?"
 
 
 def main() -> None:
@@ -117,6 +118,12 @@ def main() -> None:
     application.add_handler(PreCheckoutQueryHandler(precheckout_callback))
     application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_handler))
     application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unmanaged_group_command))
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            closed_chat_message,
+        )
+    )
     application.add_error_handler(error_handler)
 
     schedule_enforcement(application)
@@ -1071,6 +1078,58 @@ def parse_user_id_arg(args: list[str] | tuple[str, ...]) -> int:
     return user_id
 
 
+async def closed_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if not chat or not message or not user or chat.type not in GROUP_CHAT_TYPES:
+        return
+    if user.is_bot:
+        return
+
+    store: ScheduleStore = context.application.bot_data["store"]
+    schedule = store.get_schedule(chat.id)
+    if not schedule:
+        return
+    if schedule.close_mode != "readonly":
+        return
+    if is_chat_currently_open(context, schedule):
+        return
+
+    member = await context.bot.get_chat_member(chat.id, user.id)
+    if member.status in {"administrator", "creator"}:
+        return
+    if user.id in schedule.whitelist:
+        return
+
+    try:
+        await message.delete()
+    except TelegramError:
+        LOGGER.exception("Failed to delete message %s in closed chat %s", message.message_id, chat.id)
+        return
+
+    try:
+        await context.bot.send_message(chat_id=user.id, text=format_closed_chat_dm(schedule, chat.title))
+    except TelegramError as exc:
+        LOGGER.info("Could not DM user %s about closed chat %s: %s", user.id, chat.id, exc)
+
+
+def format_closed_chat_dm(schedule: ChatSchedule, chat_title: str | None = None) -> str:
+    title = (chat_title or schedule.title or str(schedule.chat_id)).strip()
+    return (
+        f"{CLOSED_CHAT_DM}\n\n"
+        f"Чат: {title}\n"
+        f"id: {schedule.chat_id}"
+    )
+
+
+def is_chat_currently_open(context: ContextTypes.DEFAULT_TYPE, schedule: ChatSchedule) -> bool:
+    cached = context.application.bot_data["chat_states"].get(schedule.chat_id)
+    if cached is not None:
+        return bool(cached)
+    return schedule.is_open_at(datetime.now(timezone.utc))
+
+
 async def unmanaged_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await leave_if_unmanaged_and_untrusted(update, context)
 
@@ -1137,9 +1196,19 @@ async def apply_chat_state(
     *,
     reason: str,
 ) -> None:
+    # For readonly close mode keep send permissions enabled so the bot can see
+    # messages, delete them, and DM the sender. Soft "text" mode still uses
+    # restrictive Telegram permissions.
+    if is_open:
+        permissions = build_permissions(True, close_mode=group.close_mode)
+    elif group.close_mode == "text":
+        permissions = build_permissions(False, close_mode="text")
+    else:
+        permissions = build_permissions(True, close_mode=group.close_mode)
+
     await application.bot.set_chat_permissions(
         chat_id=group.chat_id,
-        permissions=build_permissions(is_open, close_mode=group.close_mode),
+        permissions=permissions,
         use_independent_chat_permissions=True,
     )
     await sync_whitelist_permissions(application, group)
