@@ -14,6 +14,7 @@ Python-бот для администрирования групповых ча�
 - держать whitelist пользователей, которые могут писать при закрытом чате;
 - управлять чатами из лички через `/menu` и inline-кнопки;
 - уведомлять доверенных администраторов в личку, если смена прав не удалась;
+- принимать оплату Premium через Telegram Stars (`/premium`);
 - настраивать расписание в группе командой `/setup`;
 - хранить настройки чатов и список доверенных администраторов в SQLite;
 - добавлять и удалять доверенных администраторов командами `/add_admin` и `/remove_admin`;
@@ -60,6 +61,13 @@ LOG_LEVEL=INFO
 | `BOT_DB` | Путь к SQLite-файлу, где бот хранит расписания чатов и администраторов. |
 | `CHECK_INTERVAL_SECONDS` | Как часто проверять расписание. Минимум 10 секунд. |
 | `LOG_LEVEL` | Уровень логирования: `INFO`, `DEBUG`, `WARNING`. |
+| `MONETIZATION_ENABLED` | Включить freemium и оплату Stars (`true`/`false`). По умолчанию `false`. |
+| `PREMIUM_STARS_PRICE` | Цена Premium в Telegram Stars (XTR). |
+| `PREMIUM_DAYS` | На сколько дней выдается Premium за оплату. |
+| `FREE_MAX_CHATS` | Лимит чатов на Free. |
+| `PREMIUM_MAX_CHATS` | Лимит чатов на Premium. |
+| `PAYMENT_SUPPORT_TEXT` | Текст ответа на `/paysupport`. |
+| `PAYMENT_TERMS_TEXT` | Текст ответа на `/terms`. |
 
 ### 3. Укажите стартовых доверенных администраторов
 
@@ -148,6 +156,12 @@ docker run --env-file .env \
 | Команда | Описание |
 | --- | --- |
 | `/menu` | Inline-меню управления чатами. |
+| `/premium` | Статус тарифа и оплата Premium звездами Telegram. |
+| `/buy` | То же, что `/premium`. |
+| `/paysupport` | Поддержка по оплате. |
+| `/terms` | Условия оплаты. |
+| `/grant_premium <user_id> [days]` | Выдать Premium вручную (только seed-админы). |
+| `/revoke_premium <user_id>` | Отозвать Premium (только seed-админы). |
 | `/chats` | Показать настроенные чаты и их `chat_id`. |
 | `/status` | Показать расписания всех чатов. |
 | `/open <chat_id>` | Открыть указанный чат вручную. |
@@ -168,6 +182,18 @@ docker run --env-file .env \
 /remove_admin 987654321
 /menu
 ```
+
+## Монетизация (Telegram Stars)
+
+По умолчанию выключена (`MONETIZATION_ENABLED=false`) — все функции доступны как раньше.
+
+Если включить:
+
+- seed-админы из `config/admins.json` всегда на Premium без оплаты;
+- Free: лимит чатов (`FREE_MAX_CHATS`), одно окно, режим `readonly`;
+- Premium: больше чатов, `/windows` с несколькими окнами, `/mode text`, `/whitelist`;
+- оплата через счет в Stars (`/premium`), чеки пишутся в SQLite;
+- обязательные команды `/paysupport` и `/terms` доступны всем.
 
 ## Формат `/setup`
 

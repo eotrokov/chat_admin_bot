@@ -76,6 +76,7 @@ class ChatSchedule:
     paused: bool = False
     announce: bool = True
     whitelist: frozenset[int] = frozenset()
+    owner_user_id: int | None = None
 
     def __post_init__(self) -> None:
         if not self.windows:
@@ -108,6 +109,7 @@ class ChatSchedule:
             "paused": self.paused,
             "announce": self.announce,
             "whitelist": self.whitelist,
+            "owner_user_id": self.owner_user_id,
         }
         data.update(changes)
         return ChatSchedule(**data)  # type: ignore[arg-type]

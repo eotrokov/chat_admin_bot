@@ -1,4 +1,4 @@
-from datetime import time
+from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -18,6 +18,7 @@ def make_schedule(**overrides: object) -> ChatSchedule:
         "paused": False,
         "announce": True,
         "whitelist": frozenset(),
+        "owner_user_id": None,
     }
     data.update(overrides)
     return ChatSchedule(**data)  # type: ignore[arg-type]
@@ -118,6 +119,43 @@ def test_parse_user_id_arg() -> None:
         parse_user_id_arg(["0"])
     with pytest.raises(ValueError):
         parse_user_id_arg(["-1"])
+
+
+def test_premium_entitlement_and_payment_storage(tmp_path) -> None:
+    store = ScheduleStore(tmp_path / "bot.sqlite3")
+    until = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+
+    store.set_premium_until(111, until, source="stars")
+    assert store.get_premium_until(111) == until
+    assert store.record_star_payment(
+        user_id=111,
+        payload="premium:111:30:abc",
+        currency="XTR",
+        total_amount=150,
+        telegram_payment_charge_id="charge-1",
+        provider_payment_charge_id="",
+    )
+    assert not store.record_star_payment(
+        user_id=111,
+        payload="premium:111:30:abc",
+        currency="XTR",
+        total_amount=150,
+        telegram_payment_charge_id="charge-1",
+        provider_payment_charge_id="",
+    )
+    assert store.clear_premium(111)
+    assert store.get_premium_until(111) is None
+
+
+def test_count_schedules_for_owner(tmp_path) -> None:
+    store = ScheduleStore(tmp_path / "bot.sqlite3")
+    store.upsert_schedule(make_schedule(chat_id=-1, owner_user_id=111))
+    store.upsert_schedule(make_schedule(chat_id=-2, owner_user_id=111, title="B"))
+    store.upsert_schedule(make_schedule(chat_id=-3, owner_user_id=222, title="C"))
+
+    assert store.count_schedules_for_owner(111) == 2
+    assert store.count_schedules_for_owner(222) == 1
+    assert store.count_schedules_for_owner(999) == 0
 
 
 def test_build_permissions_modes() -> None:
