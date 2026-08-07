@@ -11,6 +11,7 @@ from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
@@ -28,6 +29,7 @@ ACTIVE_BOT_STATUSES = {"member", "administrator"}
 INACTIVE_BOT_STATUSES = {"left", "kicked"}
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_CHECK_INTERVAL_SECONDS = 60
+PRIVATE_STRANGER_REPLY = "Привет. Давай дружить!"
 
 
 def main() -> None:
@@ -51,6 +53,8 @@ def main() -> None:
     application.bot_data["chat_states"] = {}
 
     application.add_handler(ChatMemberHandler(bot_membership_changed, ChatMemberHandler.MY_CHAT_MEMBER))
+    # Non-admins in private chat get a friendly reply and never see command help.
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE, private_non_admin_gate), group=-1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
     application.add_handler(CommandHandler("setup", setup_command))
@@ -89,6 +93,19 @@ def parse_check_interval(raw_value: str | None) -> int:
     if interval < 10:
         raise ConfigError("CHECK_INTERVAL_SECONDS must be >= 10")
     return interval
+
+
+async def private_non_admin_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Reply friendly to private non-admins and stop further handlers."""
+    chat = update.effective_chat
+    message = update.effective_message
+    if not chat or chat.type != "private" or not message:
+        return
+    if await is_trusted_admin(update, context):
+        return
+
+    await message.reply_text(PRIVATE_STRANGER_REPLY)
+    raise ApplicationHandlerStop
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
